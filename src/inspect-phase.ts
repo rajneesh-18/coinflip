@@ -39,7 +39,8 @@ export async function inspectPhase(
     const review = await reviewDiff(diff, targetPath,
       context.modelReview ?? (process.env.GEMINI_API_KEY ? geminiReview : undefined),
       source, diagnosis, (model, reason) => log(context.id,
-        `model skipped model=${model} reason=${reason.replace(/\s+/g, ' ').slice(0, 160)}`), versions);
+        `model skipped model=${model} reason=${reason.replace(/\s+/g, ' ').slice(0, 160)}`),
+      versions, attempt);
     phase.state = review.verdict === 'accept' ? 'completed' : 'rejected';
     phase.verdict = review.verdict === 'reject'
       ? `${review.reason}\nPrevious diff:\n${diff.slice(0, 1200)}` : review.reason;

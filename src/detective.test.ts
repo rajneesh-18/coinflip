@@ -5,10 +5,11 @@ import { resetModelTimeouts } from './model-client.js';
 
 const input = {
   testIdentity: 'a.test.js :: flaky', failureCount: 2, totalRuns: 10,
-  failureMessages: ['expected 1, got 2'], testSource: 'assert.equal(value, 1);',
+  failureMessages: ['expected 1, got 2'], testSource: 'assert.equal(value, 1);', modules: [],
 };
 const valid = JSON.stringify({
   cause: 'race', evidence: ['shared state'], suggestedFix: 'isolate state', category: 'race',
+  file: 'src/subject.ts',
 });
 
 function withKey(callback: () => Promise<void>): Promise<void> {
@@ -24,12 +25,16 @@ function withKey(callback: () => Promise<void>): Promise<void> {
 
 test('Detective accepts a valid JSON answer and records model', async () => {
   await withKey(async () => {
-    const result = await diagnose(input, async (model) => {
+    let receivedPrompt = '';
+    const result = await diagnose(input, async (model, prompt) => {
+      receivedPrompt = prompt;
       assert.equal(model, detectiveModels[0]);
       return valid;
     });
     assert.equal(result.model, detectiveModels[0]);
     assert.equal(result.diagnosis.cause, 'race');
+    assert.equal(result.diagnosis.file, 'src/subject.ts');
+    assert.match(receivedPrompt, /\"modules\":\[\]/);
   });
 });
 

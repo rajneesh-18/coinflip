@@ -67,7 +67,7 @@ async function main(): Promise<void> {
         if (url.includes('project_pull_requests/list')) {
           const commit = ledger.phase(id, 'bug.test.js :: flaky', 'publish', 1)?.commitId;
           return new Response(JSON.stringify({ pullRequests: [{ key: '9', analysisDate: 'now',
-            revision: commit }] }));
+            commit: { sha: commit } }] }));
         }
         if (url.includes('qualitygates/project_status')) {
           return new Response(JSON.stringify({ projectStatus: { status: 'OK', conditions: [] } }));
@@ -78,7 +78,7 @@ async function main(): Promise<void> {
       event('diagnose-call');
       if (crashAt === 'diagnose' && !resuming) await waitForever();
       return JSON.stringify({ cause: 'race', evidence: ['intermittent'],
-        suggestedFix: 'make deterministic', category: 'race' });
+        suggestedFix: 'make deterministic', category: 'race', file: 'bug.test.js' });
     },
     fixer: async ({ worktree }: { worktree: string }) => {
       event('fix-call');

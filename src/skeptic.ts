@@ -18,7 +18,9 @@ export function skepticPrompt(diff: string, testSource: string, diagnosis: strin
   return 'Return only JSON in this exact format: ' +
     '{"verdict":"accept"|"reject","reason":"..."}. Review whether the diff fixes ' +
     'the recorded cause, weakens or changes what the test checks, or hides the failure. ' +
-    'A changed test file carries the human-review flag "test file changed"; consider the recorded cause.\n' +
+    'A changed test file carries the human-review flag "test file changed"; ' +
+    'consider the recorded cause. ' +
+    'Reject removing randomness, load, or delays from a test so a race is no longer seen.\n' +
     `DIAGNOSIS DATA: ${JSON.stringify(diagnosis)}\nDIFF DATA: ${JSON.stringify(diff)}\n` +
     `TEST SOURCE DATA: ${JSON.stringify(testSource)}`;
 }
@@ -192,9 +194,13 @@ function assertionChanges(oldSource: string, newSource: string): string[] {
   return rejected;
 }
 
+function isTestCode(path: string): boolean {
+  return TEST_FILE.test(path) || /(?:^|\/)(?:test-helpers|fixtures)(?:\/|$)/i.test(path);
+}
+
 export function inspectDiff(
   diff: string, targetDirectory: string, testVersions: Record<string, TestFileVersion> = {},
-  diagnosis = '',
+  diagnosis = '', attempt = 2,
 ): { rejected: string[]; flags: string[] } {
   const rejected: string[] = [];
   const flags: string[] = [];
@@ -217,6 +223,17 @@ export function inspectDiff(
   if (changedTestFiles.size > 0) flags.push('test file changed');
   const root = targetDirectory.replaceAll('\\', '/').replace(/\/$/, '');
   const files = diff.split(/^diff --git /m).slice(1);
+  const changedPaths = files.flatMap((section) => {
+    const header = section.split('\n', 1)[0] ?? '';
+    return [...header.matchAll(/(?:^| )([ab]\/[^ ]+)/g)].map((item) => item[1]!.slice(2));
+  });
+  const onlyTestCodeChanged = changedPaths.length > 0 && changedPaths.every(isTestCode);
+  if (onlyTestCodeChanged) {
+    if (attempt > 1) flags.push('only test code changed');
+    if (attempt === 1) {
+      rejected.push('only test code changed: look for the bug in the code under test first');
+    }
+  }
   let addedLoops = false;
   let addedAssertions = false;
   for (const section of files) {
@@ -262,8 +279,9 @@ export async function reviewDiff(
   diagnosis = '',
   onSkip?: import('./model-client.js').ModelSkip,
   testVersions: Record<string, TestFileVersion> = {},
+  attempt = 2,
 ): Promise<ReviewResult> {
-  const rules = inspectDiff(diff, targetDirectory, testVersions, diagnosis);
+  const rules = inspectDiff(diff, targetDirectory, testVersions, diagnosis, attempt);
   if (rules.rejected.length > 0) {
     return {
       verdict: 'reject', reason: rules.rejected.join('; '), flags: rules.flags, model: 'none',

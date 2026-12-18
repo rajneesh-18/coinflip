@@ -9,6 +9,7 @@ export interface DiagnosisInput {
   totalRuns: number;
   failureMessages: string[];
   testSource: string;
+  modules: Array<{ path: string; source: string }>;
 }
 
 export interface Diagnosis {
@@ -16,6 +17,7 @@ export interface Diagnosis {
   evidence: string[];
   suggestedFix: string;
   category: string;
+  file: string;
 }
 
 export interface DiagnosisResult {
@@ -34,17 +36,18 @@ function validate(value: unknown): Diagnosis {
   const item = value as Record<string, unknown>;
   if (typeof item.cause !== 'string' || !Array.isArray(item.evidence) ||
     !item.evidence.every((entry) => typeof entry === 'string') ||
-    typeof item.suggestedFix !== 'string' || typeof item.category !== 'string') {
+    typeof item.suggestedFix !== 'string' || typeof item.category !== 'string' ||
+    typeof item.file !== 'string') {
     throw new Error('invalid diagnosis fields');
   }
   return {
     cause: item.cause, evidence: item.evidence as string[],
-    suggestedFix: item.suggestedFix, category: item.category,
+    suggestedFix: item.suggestedFix, category: item.category, file: item.file,
   };
 }
 
 function promptFor(input: DiagnosisInput): string {
-  return `Return only JSON with cause, evidence (string array), suggestedFix, category.\n` +
+  return `Return only JSON with cause, evidence (string array), suggestedFix, category, file.\n` +
     `${JSON.stringify(input)}`;
 }
 
@@ -67,7 +70,7 @@ function fallback(input: DiagnosisInput): Diagnosis {
     cause: 'No diagnosis model was available; investigate the recorded failures.',
     evidence: input.failureMessages.slice(0, 10),
     suggestedFix: 'Make the test deterministic and preserve its assertions.',
-    category: 'unknown',
+    category: 'unknown', file: input.testIdentity.split(' :: ')[0] ?? input.testIdentity,
   };
 }
 

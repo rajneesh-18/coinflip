@@ -173,6 +173,11 @@ async function main(): Promise<void> {
         progress: ledger.progress(id),
         flaky: ledger.flaky(id),
         phases: ledger.phases(id),
+        outcomes: Object.fromEntries(ledger.savedFlakes(id).map((flake) => [
+          flake.name, ledger.outcome(id, flake.name) === 'fixed_in_test_code'
+            ? 'fixed in test code, check that no bug is hidden'
+            : ledger.outcome(id, flake.name),
+        ])),
         infrastructureFailures: ledger.progress(id).infrastructure,
       };
       console.log(JSON.stringify(status, null, 2));

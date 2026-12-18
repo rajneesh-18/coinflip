@@ -3,6 +3,7 @@ import { findProgram, requireProgram } from './program-path.js';
 import { phaseWorktree, record, save, terminal } from './phase-common.js';
 import type { HuntFlake, HuntPhaseContext, PublisherDriver } from './phase-common.js';
 import type { PullRequestInfo } from './phase-common.js';
+import { escapeText, plainText } from './escape-text.js';
 
 export type PullRequest = PullRequestInfo;
 
@@ -23,25 +24,8 @@ function originMatches(target: string, repository: string): boolean {
     normalized === `ssh://git@github.com/${repository}`;
 }
 
-const MARKDOWN_SPECIAL = new Set('\\\\`*_{}[]()#+.!|>~-');
-
 function escapeBody(value: string): string {
-  let escaped = '';
-  for (const character of value.slice(0, 1000)) {
-    if (character === '\\r' || character === '\\n' || character === '\\t') {
-      escaped += ' ';
-    } else if (character === '@') {
-      escaped += '@​';
-    } else if (character === '<') {
-      escaped += '&lt;';
-    } else if (character === '>') {
-      escaped += '&gt;';
-    } else {
-      if (MARKDOWN_SPECIAL.has(character)) escaped += '\\\\';
-      escaped += character;
-    }
-  }
-  return escaped;
+  return escapeText(value.slice(0, 1000));
 }
 
 function ghDriver(): PublisherDriver {
@@ -105,11 +89,16 @@ function bodyFor(context: HuntPhaseContext, flake: HuntFlake, attempt: number): 
   return [
     `Test: ${escapeBody(flake.name)}`,
     `Cause (Detective's hypothesis): ${escapeBody(cause)}`,
-    `Before: ${proof?.beforeCount ?? flake.failed}; after: ${proof?.afterCount ?? 0}`,
+    `failed ${proof?.beforeCount ?? flake.failed} of ${flake.total} runs before, ` +
+      `${proof?.afterCount ?? 0} of ${runInfo?.proveRuns ?? 0} after`,
     `Flags: ${escapeBody(flags.join(', ') || 'none')}`,
+    ...(flags.includes('only test code changed')
+      ? ['Outcome: fixed in test code, check that no bug is hidden'] : []),
     `Attempts: ${attempt}`,
     `Models: ${escapeBody([...new Set(modelNames)].join(', ') || 'none')}`,
-    `Run configuration: ${escapeBody(runInfo?.publish ?? '')}`,
+    `Run configuration: ${runInfo?.batches ?? 0} batches, batch size ${runInfo?.batchSize ?? 0}, ` +
+      `${runInfo?.proveRuns ?? 0} proof runs, ${runInfo?.cpus ?? 0} CPU, ` +
+      `image ${escapeBody(runInfo?.image ?? '')}`,
     '',
     'Needs a human review. Coinflip never merges.',
   ].join('\n');
@@ -149,7 +138,7 @@ export async function publishPhase(
     if (!pullRequest) {
       pullRequest = driver.createPullRequest({
         target: context.target, repository, branch, base,
-        title: `Repair flaky test ${escapeBody(flake.name)}`,
+        title: plainText(`Repair flaky test ${flake.name}`, 120),
         body: bodyFor(context, flake, attempt),
       });
     }

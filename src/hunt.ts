@@ -178,7 +178,9 @@ async function runHuntWork(options: HuntOptions): Promise<void> {
   });
   for (const flake of flakes) {
     const outcome = options.ledger.outcome(options.id, flake.name);
-    if (['fixed', 'fixed_not_published', 'ready_for_review'].includes(outcome)) continue;
+    if ([
+      'fixed', 'fixed_not_published', 'fixed_in_test_code', 'ready_for_review',
+    ].includes(outcome)) continue;
     const final = options.ledger.phase(options.id, flake.name, 'gate', 3) ??
       options.ledger.phase(options.id, flake.name, 'prove', 3) ??
       options.ledger.phase(options.id, flake.name, 'inspect', 3) ??
@@ -210,7 +212,9 @@ async function monitorAfterRepair(
     const branches = [{ label: 'original', target: options.target }];
     for (const flake of options.ledger.savedFlakes(options.id)) {
       const outcome = options.ledger.outcome(options.id, flake.name);
-      if (!['fixed', 'fixed_not_published', 'ready_for_review'].includes(outcome)) continue;
+      if (![
+        'fixed', 'fixed_not_published', 'fixed_in_test_code', 'ready_for_review',
+      ].includes(outcome)) continue;
       const inspection = [3, 2, 1].map((attempt) =>
         options.ledger.phase(options.id, flake.name, 'inspect', attempt))
         .find((phase) => phase?.commitId);

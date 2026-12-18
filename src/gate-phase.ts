@@ -3,6 +3,7 @@ import type { HuntFlake, HuntPhaseContext } from './phase-common.js';
 import type { PullRequest } from './publish-phase.js';
 import { createHash } from 'node:crypto';
 import { createPublisherDriver } from './publish-phase.js';
+import { escapeText } from './escape-text.js';
 
 export interface GateIssue {
   rule: string;
@@ -12,7 +13,7 @@ export interface GateIssue {
 }
 
 interface GateResult {
-  status: 'OK' | 'ERROR' | 'UNKNOWN';
+  status: 'OK' | 'ERROR' | 'UNKNOWN' | 'INTERRUPTED';
   conditions: unknown[];
   issues: GateIssue[];
 }
@@ -52,16 +53,20 @@ export async function pollGate(options: {
   const started = now();
   let delay = 1000;
   let lastError: unknown;
+  let listAnswered = false;
+  let matchingAnalysis = false;
   while (now() - started < 10 * 60_000) {
     try {
       const query = new URLSearchParams({ project: options.project });
       const listed = await requestJson(fetcher,
         `https://sonarcloud.io/api/project_pull_requests/list?${query}`, options.token ?? '');
+      listAnswered = true;
       const prs = (listed as { pullRequests?: Array<{ key: string; branch: string;
-        analysisDate?: string; revision?: string; commit?: string }> }).pullRequests ?? [];
+        analysisDate?: string; commit?: { sha?: string } }> }).pullRequests ?? [];
       const matching = prs.find((item) => item.key === String(options.pullRequest));
-      const analyzedCommit = matching?.revision ?? matching?.commit;
+      const analyzedCommit = matching?.commit?.sha;
       if (matching?.analysisDate && analyzedCommit === options.commit) {
+        matchingAnalysis = true;
         const statusQuery = new URLSearchParams({ projectKey: options.project,
           pullRequest: String(options.pullRequest) });
         const gateUrl = `https://sonarcloud.io/api/qualitygates/project_status?${statusQuery}`;
@@ -78,6 +83,11 @@ export async function pollGate(options: {
           line?: number; message: string }> }).issues ?? [];
         const issues = rawIssues.map((issue) => ({ rule: issue.rule, component: issue.component,
           ...(issue.line === undefined ? {} : { line: issue.line }), message: issue.message }));
+        if (gateStatus?.status === 'NONE') {
+          await wait(delay);
+          delay = Math.min(delay * 2, 30_000);
+          continue;
+        }
         return { status: gateStatus?.status === 'OK' ? 'OK' : 'ERROR',
           conditions: gateStatus?.conditions ?? [], issues };
       }
@@ -90,7 +100,14 @@ export async function pollGate(options: {
     }
     if (now() - started >= 10 * 60_000) break;
   }
-  return { status: 'UNKNOWN', conditions: lastError ? [String(lastError)] : [], issues: [] };
+  if (lastError && (!listAnswered || matchingAnalysis)) {
+    return {
+      status: 'INTERRUPTED',
+      conditions: ['SonarQube unavailable; run can be resumed'],
+      issues: [],
+    };
+  }
+  return { status: 'UNKNOWN', conditions: [], issues: [] };
 }
 
 function addComment(context: HuntPhaseContext, flake: HuntFlake, attempt: number,
@@ -112,8 +129,12 @@ export async function gatePhase(
   if (saved) {
     try {
       const status = (JSON.parse(saved.verdict) as { status?: string }).status;
-      const outcome = status === 'OK' ? 'ready_for_review' :
-        status === 'UNKNOWN' ? 'needs_you' : 'pending';
+      const testOnly = context.ledger.phase(context.id, flake.name, 'inspect', attempt)
+        ?.flags.includes('only test code changed');
+      let outcome: 'pending' | 'fixed_in_test_code' | 'ready_for_review' | 'needs_you' =
+        'pending';
+      if (status === 'OK') outcome = testOnly ? 'fixed_in_test_code' : 'ready_for_review';
+      else if (status === 'UNKNOWN') outcome = 'needs_you';
       context.ledger.setOutcome(context.id, flake.name, outcome);
     } catch { /* Preserve the current outcome for a malformed saved result. */ }
     return;
@@ -131,18 +152,31 @@ export async function gatePhase(
       token: process.env.SONAR_TOKEN, ...options });
     phase.commitId = publish.commitId;
     phase.verdict = JSON.stringify(result);
-    phase.state = result.status === 'OK' ? 'completed' : 'failed';
+    phase.state = 'failed';
+    if (result.status === 'OK') phase.state = 'completed';
+    if (result.status === 'INTERRUPTED') phase.state = 'interrupted';
     if (result.status === 'OK') {
       addComment(context, flake, attempt, 'SonarQube quality gate passed. Ready for human review.');
     }
     await save(context, phase, started);
-    const outcome = result.status === 'OK' ? 'ready_for_review' :
-      result.status === 'UNKNOWN' ? 'needs_you' : 'pending';
+    if (result.status === 'INTERRUPTED') {
+      throw new Error(`SonarQube unavailable; run ${context.id} can be resumed`);
+    }
+    const testOnly = context.ledger.phase(context.id, flake.name, 'inspect', attempt)
+      ?.flags.includes('only test code changed');
+    let outcome = 'pending' as 'pending' | 'fixed_in_test_code' | 'ready_for_review' | 'needs_you';
+    if (result.status === 'OK') {
+      outcome = testOnly ? 'fixed_in_test_code' : 'ready_for_review';
+    } else if (result.status === 'UNKNOWN') {
+      outcome = 'needs_you';
+    }
     context.ledger.setOutcome(context.id, flake.name, outcome);
   } catch (error) {
-    phase.state = 'running';
-    phase.verdict = error instanceof Error ? error.message : String(error);
-    await save(context, phase, started);
+    if (phase.state !== 'interrupted') {
+      phase.state = 'running';
+      phase.verdict = error instanceof Error ? error.message : String(error);
+      await save(context, phase, started);
+    }
     throw error;
   }
 }
@@ -161,20 +195,8 @@ export function addGateFailureComment(
     `Why: ${detail}\n\nNeeds a human review. Coinflip never merges.`);
 }
 
-const MARKDOWN_SPECIAL = new Set('\\\\`*_{}[]()#+.!|>~-');
-
 function escapeComment(value: string): string {
-  let escaped = '';
-  for (const character of value.slice(0, 4000)) {
-    if (character === '@') escaped += '@​';
-    else if (character === '<') escaped += '&lt;';
-    else if (character === '>') escaped += '&gt;';
-    else {
-      if (MARKDOWN_SPECIAL.has(character)) escaped += '\\\\';
-      escaped += character;
-    }
-  }
-  return escaped;
+  return escapeText(value.slice(0, 4000));
 }
 
 export function gateFeedback(verdict: string): string {

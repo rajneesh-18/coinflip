@@ -29,7 +29,8 @@ test('report uses ledger outcomes and does not claim unproved fixes', async () =
       return '42 tests fixed.';
     });
     const report = await readFile(path, 'utf8');
-    assert.match(report, /^# 0 fixed, 1 needs you\./);
+    assert.match(report,
+      /^# 0 fixed, 0 fixed in test code, check that no bug is hidden, 1 needs you\./);
     assert.match(report, /Before: failed 14 of 300; after: not proved/);
     assert.match(report, /Gate: unknown/);
     assert.match(report, /Gate unknown/);
@@ -37,6 +38,25 @@ test('report uses ledger outcomes and does not claim unproved fixes', async () =
     assert.match(report, /Evidence: overlap/);
     assert.ok(report.includes('Crashes survived (resumes): 1.'));
     assert.doesNotMatch(report, /Outcome: fixed\./);
+  } finally {
+    ledger.close();
+    process.chdir(original);
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('report identifies a passing test-only fix as needing bug review', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'coinflip-report-test-only-'));
+  const original = process.cwd();
+  const ledger = new Ledger(join(directory, 'ledger.sqlite'));
+  try {
+    process.chdir(directory);
+    ledger.createRun('test-only', '.', 'commit', false, 1, 2, { kind: 'hunt' });
+    ledger.setFlakes('test-only', [{ name: 'flaky.test.js', failed: 1, total: 2 }]);
+    ledger.setOutcome('test-only', 'flaky.test.js', 'fixed_in_test_code');
+    const report = await readFile(await writeReport(ledger, 'test-only'), 'utf8');
+    assert.match(report, /Outcome: fixed in test code, check that no bug is hidden\./);
+    assert.match(report, /0 fixed, 1 fixed in test code, check that no bug is hidden/);
   } finally {
     ledger.close();
     process.chdir(original);

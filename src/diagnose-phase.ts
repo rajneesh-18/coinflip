@@ -2,6 +2,37 @@ import { diagnose } from './detective.js';
 import { record, save, terminal, testFile, previousDiff } from './phase-common.js';
 import type { HuntFlake, HuntPhaseContext } from './phase-common.js';
 import { log, readFile, resolve } from './phase-common.js';
+import { dirname, isAbsolute, relative, resolve as resolvePath } from 'node:path';
+
+async function importedModules(
+  source: string, sourcePath: string, target: string,
+): Promise<Array<{ path: string; source: string }>> {
+  const importPattern = /(?:from\s*|import\s*|require\s*\()(['"])(\.\.?\/[^'"]+)\1/g;
+  const imports = [...source.matchAll(importPattern)];
+  const modules: Array<{ path: string; source: string }> = [];
+  let total = 0;
+  for (const match of imports) {
+    const specifier = match[2];
+    if (!specifier || modules.length >= 5) break;
+    const base = resolvePath(dirname(sourcePath), specifier);
+    const withoutJs = base.endsWith('.js') ? base.slice(0, -3) : base;
+    const candidates = [base, `${withoutJs}.ts`, `${withoutJs}.tsx`, `${withoutJs}.js`,
+      `${withoutJs}.mjs`, `${withoutJs}.cjs`, `${withoutJs}/index.ts`,
+      `${withoutJs}/index.js`];
+    for (const candidate of candidates) {
+      const path = relative(target, candidate);
+      if (path.startsWith('..') || isAbsolute(path)) continue;
+      const content = await readFile(candidate, 'utf8').catch(() => '');
+      if (!content) continue;
+      const bounded = content.slice(0, 20_000 - total);
+      modules.push({ path, source: bounded });
+      total += bounded.length;
+      break;
+    }
+    if (total >= 20_000) break;
+  }
+  return modules;
+}
 
 export async function diagnosePhase(
   context: HuntPhaseContext, flake: HuntFlake, attempt: number,
@@ -38,6 +69,7 @@ export async function diagnosePhase(
         ...(oldDiff ? [`Previous diff:\n${oldDiff}`] : []),
       ].slice(-20),
       testSource: source,
+      modules: await importedModules(source, sourcePath, context.target),
     };
     const diagnosis = await diagnose(input, context.diagnoseCall, undefined, undefined,
       (model, reason) => log(context.id,

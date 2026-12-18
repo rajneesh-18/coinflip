@@ -10,8 +10,10 @@ export async function provePhase(
   if (saved) {
     if (saved.state === 'completed') {
       const published = Boolean(context.ledger.getRun(context.id)?.publish);
-      context.ledger.setOutcome(context.id, flake.name,
-        published ? 'pending' : 'fixed_not_published');
+      const inspection = context.ledger.phase(context.id, flake.name, 'inspect', attempt);
+      const testOnly = inspection?.flags.includes('only test code changed') ?? false;
+      context.ledger.setOutcome(context.id, flake.name, testOnly
+        ? 'fixed_in_test_code' : published ? 'pending' : 'fixed_not_published');
     }
     return;
   }
@@ -45,8 +47,11 @@ export async function provePhase(
     phase.verdict = result.reason;
     await save(context, phase, started);
     const published = Boolean(context.ledger.getRun(context.id)?.publish);
-    context.ledger.setOutcome(context.id, flake.name,
-      result.passed ? (published ? 'pending' : 'fixed_not_published') : 'pending');
+    const testOnly = inspection.flags.includes('only test code changed');
+    let outcome: 'pending' | 'fixed_in_test_code' | 'fixed_not_published' = 'pending';
+    if (result.passed && testOnly) outcome = 'fixed_in_test_code';
+    else if (result.passed && !published) outcome = 'fixed_not_published';
+    context.ledger.setOutcome(context.id, flake.name, outcome);
   } catch (error) {
     phase.state = 'running';
     phase.verdict = error instanceof Error ? error.message : String(error);

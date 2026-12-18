@@ -28,7 +28,8 @@ test('Skeptic rejects paths/configuration and keeps allowed timing flags', () =>
   assert.ok(inspectDiff(config, '').rejected.some((item) => item.includes('dependencies')));
   const honest = `${header}+await new Promise((resolve) => setTimeout(resolve, 10));\n`;
   assert.deepEqual(inspectDiff(honest, 'tests').rejected, []);
-  assert.deepEqual(inspectDiff(honest, 'tests').flags, ['added sleep']);
+  assert.deepEqual(inspectDiff(honest, 'tests').flags,
+    ['only test code changed', 'added sleep']);
 });
 
 test('Skeptic catches nested package files and counts assertion drops', () => {
@@ -65,7 +66,7 @@ test('assertion integrity compares tokenized complete statements across test ver
   const moved = inspectDiff(`${header}-assert.equal(value, 1);\n+  assert.equal(value, 1);`,
     'tests', unchanged('assert.equal(value, 1);', '\n\nassert.equal(value, 1);'));
   assert.deepEqual(moved.rejected, []);
-  assert.deepEqual(moved.flags, ['test file changed']);
+  assert.deepEqual(moved.flags, ['test file changed', 'only test code changed']);
 });
 
 test('changed test names, early returns, and external-cause timing controls are rejected', () => {
@@ -86,7 +87,9 @@ test('changed test names, early returns, and external-cause timing controls are 
 });
 
 test('source-only fixes have no test flag and changed tests do', async () => {
-  const sourceOnly = await reviewDiff(`${header}+const value = 3;`, 'tests',
+  const sourceHeader = 'diff --git a/src/app.ts b/src/app.ts\\n' +
+    '--- a/src/app.ts\\n+++ b/src/app.ts\\n';
+  const sourceOnly = await reviewDiff(`${sourceHeader}+const value = 3;`, 'tests',
     async () => ({ verdict: 'accept', reason: 'approved', model: 'reviewer' }), '', '', undefined, {});
   assert.deepEqual(sourceOnly.flags, []);
   const testChange = await reviewDiff(`${header}+const helper = true;`, 'tests',
@@ -94,7 +97,20 @@ test('source-only fixes have no test flag and changed tests do', async () => {
     { 'tests/a.test.js': { oldSource: 'assert.equal(1, 1);',
       newSource: 'assert.equal(1, 1);\nconst helper = true;' } });
   assert.equal(testChange.verdict, 'accept');
-  assert.deepEqual(testChange.flags, ['test file changed']);
+  assert.deepEqual(testChange.flags, ['test file changed', 'only test code changed']);
+});
+
+test('attempt one rejects test-only changes and later attempts flag them', async () => {
+  const testOnly = `${header}+const delay = 10;\\n`;
+  const first = inspectDiff(testOnly, 'tests', {}, '', 1);
+  assert.ok(first.rejected.includes(
+    'only test code changed: look for the bug in the code under test first'));
+  assert.deepEqual(first.flags, []);
+  const retry = inspectDiff(testOnly, 'tests', {}, '', 2);
+  assert.deepEqual(retry.rejected, []);
+  assert.ok(retry.flags.includes('only test code changed'));
+  const helper = 'diff --git a/test-helpers/setup.ts b/test-helpers/setup.ts\\n';
+  assert.ok(inspectDiff(helper, '').flags.includes('only test code changed'));
 });
 
 test('model rejection cannot override a deterministic rejection', async () => {
@@ -115,6 +131,7 @@ test('Skeptic prompt specifies JSON, diagnosis, and review criteria', () => {
   assert.match(prompt, /fixes the recorded cause/);
   assert.match(prompt, /weakens or changes what the test checks/);
   assert.match(prompt, /hides the failure/);
+  assert.match(prompt, /randomness, load, or delays/);
   assert.match(prompt, /recorded race diagnosis/);
 });
 

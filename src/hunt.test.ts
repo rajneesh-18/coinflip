@@ -20,12 +20,15 @@ interface Fixture {
   originalCwd: string;
 }
 
-async function fixture(names = ['bug.test.js :: flaky']): Promise<Fixture> {
+async function fixture(
+  names = ['bug.test.js :: flaky'],
+  testSource = 'test("flaky", () => {});\n',
+): Promise<Fixture> {
   const originalCwd = process.cwd();
   const directory = await mkdtemp(join(tmpdir(), 'coinflip-hunt-'));
   const target = join(directory, 'package');
   await mkdir(target, { recursive: true });
-  await writeFile(join(target, 'bug.test.js'), 'test("flaky", () => {});\n');
+  await writeFile(join(target, 'bug.test.js'), testSource);
   await writeFile(join(target, 'bug.js'), 'export const value = 0;\n');
   await writeFile(join(directory, '.gitignore'), '.coinflip/\nruns/\n');
   execFileSync(git, ['init', '-q'], { cwd: directory });
@@ -92,7 +95,8 @@ function options(value: Fixture, testExecutor: Executor, overrides: {
     maxFlakes: overrides.maxFlakes ?? 1,
     proveRuns: 1, ledger: value.ledger, executor: testExecutor,
     diagnoseCall: overrides.diagnoseCall ?? (async () => JSON.stringify({
-      cause: 'timing', evidence: ['intermittent'], suggestedFix: 'make stable', category: 'race',
+      cause: 'timing', evidence: ['intermittent'], suggestedFix: 'make stable',
+      category: 'race', file: 'bug.test.js',
     })),
     fixer: overrides.fixer ?? (async ({ worktree }) => {
       await writeFile(join(worktree, 'package', 'bug.js'), 'export const value = 1;\n');
@@ -118,6 +122,87 @@ async function run(
 ) {
   await runHunt(options(value, testExecutor, override));
 }
+
+test('Detective receives direct imported modules with repository-relative paths', async () => {
+  const value = await fixture(['bug.test.js :: flaky'],
+    'import { value } from "./bug.js";\ntest("flaky", () => assert.equal(value, 0));\n');
+  const oldKey = process.env.GEMINI_API_KEY;
+  try {
+    let prompt = '';
+    await runHunt(options(value, executor(['bug.test.js :: flaky']), {
+      diagnoseCall: async (_model, content) => {
+        prompt = content;
+        return JSON.stringify({ cause: 'race', evidence: [], suggestedFix: 'fix',
+          category: 'race', file: 'bug.js' });
+      },
+    }));
+    assert.match(prompt, /\"path\":\"bug.js\"/);
+    assert.match(prompt, /export const value = 0/);
+  } finally {
+    if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = oldKey;
+    await cleanup(value);
+  }
+});
+
+test('test-only fixes are rejected first, then kept flagged in outcome and report', async () => {
+  const value = await fixture();
+  const oldKey = process.env.GEMINI_API_KEY;
+  let fixes = 0;
+  let pullRequestBody = '';
+  const publisher: PublisherDriver = {
+    originMatches: () => true,
+    defaultBranch: () => 'main',
+    findPullRequest: () => undefined,
+    push: () => undefined,
+    createPullRequest: ({ body }) => {
+      pullRequestBody = body;
+      return { number: 11, url: 'https://example.invalid/11' };
+    },
+    hasComment: () => false,
+    comment: () => undefined,
+  };
+  try {
+    await run(value, executor(['bug.test.js :: flaky']), {
+      publisher,
+      sonar: {
+        fetcher: async (input) => {
+          const url = String(input);
+          if (url.includes('project_pull_requests/list')) {
+            const published = value.ledger.phase(value.id, 'bug.test.js :: flaky',
+              'publish', 2);
+            return new Response(JSON.stringify({ pullRequests: [{ key: '11',
+              analysisDate: 'today', commit: { sha: published?.commitId } }] }));
+          }
+          if (url.includes('qualitygates/project_status')) {
+            return new Response(JSON.stringify({ projectStatus: { status: 'OK' } }));
+          }
+          return new Response(JSON.stringify({ issues: [] }));
+        },
+      },
+      fixer: async ({ worktree }) => {
+        fixes += 1;
+        await writeFile(join(worktree, 'package', 'bug.test.js'),
+          `test("flaky", () => {}); // attempt ${fixes}\n`);
+        return { status: 'finished', output: '', changed: true, sessionId: 'fake' };
+      },
+    });
+    assert.equal(fixes, 2);
+    const first = value.ledger.phase(value.id, 'bug.test.js :: flaky', 'inspect', 1);
+    const second = value.ledger.phase(value.id, 'bug.test.js :: flaky', 'inspect', 2);
+    assert.match(first?.verdict ?? '', /only test code changed: look for the bug/);
+    assert.ok(second?.flags.includes('only test code changed'));
+    assert.match(pullRequestBody,
+      /Outcome: fixed in test code, check that no bug is hidden/);
+    assert.equal(value.ledger.outcome(value.id, 'bug.test.js :: flaky'), 'fixed_in_test_code');
+    const report = await readFile(join(value.directory, 'runs', `${value.id}.report.md`), 'utf8');
+    assert.match(report, /Outcome: fixed in test code, check that no bug is hidden\./);
+  } finally {
+    if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = oldKey;
+    await cleanup(value);
+  }
+});
 
 test('hunt fixes a flake on its first attempt and commits only the fix', async () => {
   const value = await fixture();
@@ -148,6 +233,27 @@ test('hunt fixes a flake on its first attempt and commits only the fix', async (
     const tree = execFileSync(git, ['-C', value.directory, 'show', '--pretty=format:',
       '--name-only', commit], { encoding: 'utf8' });
     assert.deepEqual(tree.trim().split(/\r?\n/), ['package/bug.js']);
+  } finally {
+    if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = oldKey;
+    await cleanup(value);
+  }
+});
+
+test('a worker that exits early with a useful diff continues to inspection', async () => {
+  const value = await fixture();
+  const oldKey = process.env.GEMINI_API_KEY;
+  try {
+    await run(value, executor(['bug.test.js :: flaky']), {
+      fixer: async ({ worktree }) => {
+        await writeFile(join(worktree, 'package', 'bug.js'), 'export const value = 1;\\n');
+        return { status: 'failed', output: 'worker exited 1', changed: true,
+          sessionId: 'fake' };
+      },
+    });
+    const phase = value.ledger.phase(value.id, 'bug.test.js :: flaky', 'fix', 1);
+    assert.equal(phase?.state, 'completed');
+    assert.equal(phase?.verdict, 'finished early, continuing to inspection');
   } finally {
     if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = oldKey;
@@ -199,7 +305,8 @@ test('proof can fail once and the next attempt can pass', async () => {
       diagnoseCall: async (_model, prompt) => {
         diagnosisPrompts.push(prompt);
         return JSON.stringify({ cause: 'timing', evidence: ['intermittent'],
-          suggestedFix: 'make stable', category: 'race' });
+          suggestedFix: 'make stable', category: 'race',
+          file: 'bug.test.js' });
       },
       fixer: async ({ worktree, briefPath }) => {
         briefs.push(await readFile(briefPath, 'utf8'));
@@ -214,6 +321,7 @@ test('proof can fail once and the next attempt can pass', async () => {
       'completed');
     assert.ok((briefs[0] ?? '').includes(
       "--test-name-pattern='^flaky$' 'bug.test.js'"));
+    assert.match(briefs[0] ?? '', /Suspected bug file: bug.test.js/);
     assert.match(briefs[1] ?? '', /Failure message: still flaky/);
     assert.match(briefs[1] ?? '', /1 of 1 runs failed/);
     assert.match(briefs[1] ?? '', /Previous diff:[\s\S]*bug.js/);
@@ -315,7 +423,7 @@ test('a thrown fixer is retried without repeating completed diagnosis', async ()
   settings.diagnoseCall = async () => {
     diagnosisCalls += 1;
     return JSON.stringify({
-      cause: 'timing', evidence: [], suggestedFix: 'stable', category: 'race',
+      cause: 'timing', evidence: [], suggestedFix: 'stable', category: 'race', file: 'bug.test.js',
     });
   };
   try {
@@ -455,6 +563,7 @@ test('Sonar failure continues on the fix commit and reuses the pull request', as
   const value = await fixture(['bug.test.js :: @reviewer **inject**']);
   const oldKey = process.env.GEMINI_API_KEY;
   const createBodies: string[] = [];
+  const createTitles: string[] = [];
   const events: string[] = [];
   let activePullRequest = false;
   let gateCalls = 0;
@@ -464,9 +573,10 @@ test('Sonar failure continues on the fix commit and reuses the pull request', as
     findPullRequest: () => activePullRequest ? { number: 7, url: 'https://example.invalid/7' }
       : undefined,
     push: (_target, branch) => { events.push(`push:${branch}`); },
-    createPullRequest: ({ body }) => {
+    createPullRequest: ({ body, title }) => {
       activePullRequest = true;
       createBodies.push(body);
+      createTitles.push(title);
       return { number: 7, url: 'https://example.invalid/7' };
     },
     hasComment: (_target, _repo, _number, marker) => events.includes(marker),
@@ -484,7 +594,7 @@ test('Sonar failure continues on the fix commit and reuses the pull request', as
             const first = value.ledger.phase(value.id, flakeName, 'publish', 1);
             const second = value.ledger.phase(value.id, flakeName, 'publish', 2);
             return new Response(JSON.stringify({ pullRequests: [{ key: '7', analysisDate: 'now',
-              revision: second?.commitId ?? first?.commitId }] }));
+              commit: { sha: second?.commitId ?? first?.commitId } }] }));
           }
           if (url.includes('qualitygates/project_status')) {
             gateCalls += 1;
@@ -504,8 +614,13 @@ test('Sonar failure continues on the fix commit and reuses the pull request', as
     assert.equal(createBodies.length, 1);
     assert.equal(events.filter((event) => event.startsWith('push:')).length, 2);
     assert.equal(createBodies[0]?.includes('@reviewer'), false);
-    assert.equal(createBodies[0]?.includes('**inject**'), false);
+    assert.equal(createBodies[0]?.includes('\\*\\*inject\\*\\*'), true);
     assert.equal(createBodies[0]?.includes('Coinflip never merges'), true);
+    assert.match(createBodies[0] ?? '', /1 batches, batch size 2, 1 proof runs, 1 CPU/);
+    assert.match(createBodies[0] ?? '', /image node:22\\-alpine/);
+    assert.match(createBodies[0] ?? '', /failed 1 of 2 runs before, 0 of 1 after/);
+    assert.equal(createTitles[0]?.includes('**'), true);
+    assert.ok((createTitles[0]?.length ?? 0) <= 120);
     const passedComments = events.filter((event) =>
       event.includes('SonarQube quality gate passed'));
     assert.equal(passedComments.length, 1);
@@ -551,7 +666,7 @@ test('three Sonar gate failures end in needs_you and comment without closing the
               phase.phase === 'publish');
             const current = phases.at(-1);
             return new Response(JSON.stringify({ pullRequests: [{ key: '8', analysisDate: 'now',
-              revision: current?.commitId }] }));
+              commit: { sha: current?.commitId } }] }));
           }
           if (url.includes('qualitygates/project_status')) {
             return new Response(JSON.stringify({ projectStatus: { status: 'ERROR',
@@ -597,7 +712,7 @@ test('an unknown Sonar gate is terminal and never logs the token', async () => {
       diagnoseCall: async () => {
         diagnoses += 1;
         return JSON.stringify({ cause: 'timing', evidence: [], suggestedFix: 'stable',
-          category: 'race' });
+          category: 'race', file: 'bug.test.js' });
       },
       sonar: {
         now: () => clock,

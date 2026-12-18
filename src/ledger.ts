@@ -7,7 +7,8 @@ export interface TestResult { name: string; outcome: Outcome; reason?: string }
 export type PhaseState =
   | 'pending' | 'running' | 'completed' | 'rejected' | 'failed' | 'interrupted';
 export type HuntOutcome =
-  | 'fixed' | 'fixed_not_published' | 'ready_for_review' | 'needs_you' | 'pending';
+  | 'fixed' | 'fixed_not_published' | 'fixed_in_test_code'
+  | 'ready_for_review' | 'needs_you' | 'pending';
 export interface PhaseRecord {
   testName: string;
   phase: string;

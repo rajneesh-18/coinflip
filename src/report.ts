@@ -65,6 +65,8 @@ function reportTest(ledger: Ledger, id: string, name: string, proveRuns: number)
   if (outcome === 'needs_you' || outcome === 'pending') {
     lines.push(`Needs a human (${outcome}): ${causeFor(phaseFor(phases, 'diagnose'))}.`);
     lines.push(`Evidence: ${evidenceFor(phaseFor(phases, 'diagnose'))}`);
+  } else if (outcome === 'fixed_in_test_code') {
+    lines.push('Outcome: fixed in test code, check that no bug is hidden.');
   } else if (outcome === 'fixed_not_published' || outcome === 'fixed' ||
     outcome === 'ready_for_review') {
     const result = outcome === 'ready_for_review'
@@ -112,12 +114,16 @@ export async function writeReport(
     return outcome === 'fixed' || outcome === 'fixed_not_published' ||
       outcome === 'ready_for_review';
   }).length;
+  const testOnly = flakes.filter((flake) =>
+    ledger.outcome(id, flake.name) === 'fixed_in_test_code').length;
   const needs = flakes.filter((flake) => ledger.outcome(id, flake.name) === 'needs_you').length;
   const stats = ledger.reportStats(id);
   const fallback = flakes.length === 0 ? 'No flakes were found.' :
-    `${fixed} fixed, ${needs} needs you.`;
+    `${fixed} fixed, ${testOnly} fixed in test code, check that no bug is hidden, ` +
+      `${needs} needs you.`;
   const facts = [
-    `Flakes: ${flakes.length}`, `Fixed: ${fixed}`, `Needs you: ${needs}`,
+    `Flakes: ${flakes.length}`, `Fixed: ${fixed}`, `Fixed in test code: ${testOnly}`,
+    `Needs you: ${needs}`,
     `Test runs: ${stats.results}`, `Infrastructure failures: ${stats.infrastructure}`,
   ];
   const candidate = modelOpening ? await modelOpening(facts).catch(() => undefined) : undefined;

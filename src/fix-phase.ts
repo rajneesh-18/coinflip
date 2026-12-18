@@ -36,7 +36,7 @@ export async function fixPhase(
       testName: flake.name, commitId: base });
     resetWorktree(tree);
     const diagnosis = JSON.parse(diagnosisPhase.verdict) as {
-      diagnosis: { cause: string; evidence: string[]; suggestedFix: string };
+      diagnosis: { cause: string; evidence: string[]; suggestedFix: string; file: string };
     };
     const previousReason = attempt > 1
       ? (gateFailed ? previousGate?.verdict : previous?.verdict)
@@ -64,6 +64,7 @@ export async function fixPhase(
       `Repair flaky test ${flake.name}.`, `Diagnosis: ${diagnosis.diagnosis.cause}`,
       `Evidence: ${diagnosis.diagnosis.evidence.join('; ')}`,
       `Suggested fix: ${diagnosis.diagnosis.suggestedFix}`,
+      `Suspected bug file: ${diagnosis.diagnosis.file}`,
       `Previous rejection: ${previousReason || 'none'}`,
       `Previous proof: ${failedProof.length} of ${previousProof.length} runs failed.`,
       `Failure message: ${failedProof[0]?.reason ?? 'none recorded'}`,
@@ -104,7 +105,9 @@ export async function fixPhase(
     phase.finalText = result.finalText;
     phase.tokenUsage = result.tokenUsage;
     phase.modelRequests = result.modelRequests;
-    phase.verdict = result.status === 'finished' ? 'finished' : result.status;
+    phase.verdict = result.status === 'finished' ? 'finished' :
+      result.status === 'failed' && result.changed
+        ? 'finished early, continuing to inspection' : result.status;
     await save(context, phase, started);
   } catch (error) {
     if (phase.state === 'running') {
