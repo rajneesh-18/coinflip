@@ -59,7 +59,14 @@ interface PhaseInput {
   attempt: number;
 }
 
-function isFinalOutcome(outcome: string): boolean {
+function isAcceptedRepair(outcome: string): boolean {
+  return [
+    'fixed', 'fixed_not_published', 'fixed_in_test_code',
+    'ready_for_review',
+  ].includes(outcome);
+}
+
+function isNoFurtherAttempt(outcome: string): boolean {
   return [
     'fixed', 'fixed_not_published', 'fixed_in_test_code',
     'ready_for_review', 'needs_you',
@@ -229,11 +236,14 @@ async function monitorAfterRepair(
   const run = options.ledger.getRun(options.id);
   const requested = run?.conditions ?? ['normal'];
   let batch = 0;
+  while (options.ledger.hasMonitoringBatch(options.id, batch)) {
+    batch += 1;
+  }
   while (now() < deadline) {
     const branches = [{ label: 'original', target: options.target }];
     for (const flake of options.ledger.savedFlakes(options.id)) {
       const outcome = options.ledger.outcome(options.id, flake.name);
-      if (!isFinalOutcome(outcome)) continue;
+      if (!isAcceptedRepair(outcome)) continue;
       const inspection = [3, 2, 1].map((attempt) =>
         options.ledger.phase(options.id, flake.name, 'inspect', attempt))
         .find((phase) => phase?.commitId);
@@ -288,8 +298,9 @@ async function monitorAfterRepair(
     }
 
     if (batchSuccess) {
-      for (const res of branchResults) {
-        options.ledger.recordMonitoringBatch(options.id, batch, res.branch, res.rows);
+      options.ledger.recordMonitoringBatch(options.id, batch, branchResults);
+      if (process.env.COINFLIP_TEST_CRASH_AFTER_MONITORING === String(batch)) {
+        process.kill(process.pid, 'SIGKILL');
       }
       batch += 1;
     }
@@ -321,7 +332,7 @@ async function repairMonitoringFlake(
       await gatePhase(context, flake, attempt, context.sonar);
     }
     const outcome = context.ledger.outcome(context.id, flake.name);
-    if (isFinalOutcome(outcome)) return;
+    if (isNoFurtherAttempt(outcome)) return;
   }
   markExhausted(context, flake);
 }

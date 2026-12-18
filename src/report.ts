@@ -182,7 +182,6 @@ export async function writeReport(
   await writeFile(path, content);
   return path;
   } catch (err) {
-    console.error('WRITE REPORT ERROR:', err);
     throw err;
   }
 }

@@ -836,3 +836,59 @@ test('flake list is capped and preserves distinct nearly equal identities', asyn
     await cleanup(value);
   }
 });
+
+test('monitoring resume continues from next batch without duplication or loss', async () => {
+  const value = await fixture();
+  const oldKey = process.env.GEMINI_API_KEY;
+  let clock = Date.now();
+  let batchesRun = 0;
+  const monitoringExecutor: Executor = {
+    execute: async (_target, _id, batch, iteration) => {
+      batchesRun = Math.max(batchesRun, batch + 1);
+      return [{ name: 'bug.test.js :: flaky', outcome: iteration === 0 ? 'passed' : 'failed' }];
+    },
+  };
+  try {
+    let batchCount = 0;
+    const settings = options(value, monitoringExecutor, {
+      minHours: 1,
+      now: () => clock,
+      wait: async (milliseconds) => {
+        clock += milliseconds;
+        batchCount += 1;
+        if (batchCount >= 2) {
+          clock += 1000000000;
+        }
+      },
+    });
+    await runHunt(settings);
+    const count1 = value.ledger.monitoringCount(value.id);
+    assert.equal(batchesRun, 2);
+
+    const ledger2 = new Ledger(join(value.directory, '.coinflip', 'ledger.sqlite'));
+    clock = Date.now();
+    let resumeBatchCount = 0;
+    const settingsResume = {
+      ...options(value, monitoringExecutor, {
+        minHours: 1,
+        now: () => clock,
+        wait: async (milliseconds) => {
+          clock += milliseconds;
+          resumeBatchCount += 1;
+          if (resumeBatchCount >= 2) {
+            clock += 1000000000;
+          }
+        },
+      }),
+      ledger: ledger2,
+      resume: true,
+    };
+    await runHunt(settingsResume);
+    assert.equal(value.ledger.monitoringCount(value.id), count1 * 2);
+    ledger2.close();
+  } finally {
+    if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = oldKey;
+    await cleanup(value);
+  }
+});

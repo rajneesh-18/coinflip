@@ -102,3 +102,26 @@ test('legacy phase rows migrate to attempt keys and hunt outcomes', () => {
   }
 });
 
+test('conditionCounts and monitoringFlakes exclude repaired branches', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'ledger-monitoring-'));
+  const ledger = new Ledger(join(directory, 'x.db'));
+  ledger.createRun('r', '.', 'commit', false, 1, 2);
+  ledger.setBatchCondition('r', 1000000, 'normal', 1);
+  ledger.recordMonitoringBatch('r', 0, [
+    { branch: 'original', rows: [[{ name: 'test-a', outcome: 'failed' }, { name: 'test-a', outcome: 'passed' }]] },
+    { branch: 'repaired-test', rows: [[{ name: 'test-a', outcome: 'passed' }, { name: 'test-a', outcome: 'passed' }]] },
+  ]);
+  const counts = ledger.conditionCounts('r', 'test-a');
+  assert.equal(counts.length, 1);
+  assert.equal(counts[0]?.failed, 1);
+  assert.equal(counts[0]?.total, 2);
+
+  const monitoringFlakes = ledger.monitoringFlakes('r');
+  assert.equal(monitoringFlakes.length, 1);
+  assert.equal(monitoringFlakes[0]?.name, 'test-a');
+  assert.equal(monitoringFlakes[0]?.failed, 1);
+
+  ledger.close();
+  rmSync(directory, { recursive: true, force: true });
+});
+

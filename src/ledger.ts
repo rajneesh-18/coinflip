@@ -279,7 +279,7 @@ export class Ledger {
         FROM monitoring_results
         JOIN batch_conditions ON batch_conditions.run_id=monitoring_results.run_id AND
           batch_conditions.batch_index=(1000000 + monitoring_results.batch_index)
-        WHERE monitoring_results.run_id=? AND monitoring_results.outcome IN ('passed','failed')
+        WHERE monitoring_results.run_id=? AND monitoring_results.branch='original' AND monitoring_results.outcome IN ('passed','failed')
       )
       SELECT name, profile, SUM(outcome='failed') AS failed, COUNT(*) AS total
       FROM combined
@@ -292,6 +292,11 @@ export class Ledger {
 
   hasBatch(id: string, index: number): boolean {
     const statement = 'SELECT 1 FROM batches WHERE run_id=? AND batch_index=?';
+    return Boolean(this.db.prepare(statement).get(id, index));
+  }
+
+  hasMonitoringBatch(id: string, index: number): boolean {
+    const statement = 'SELECT 1 FROM monitoring_results WHERE run_id=? AND batch_index=? LIMIT 1';
     return Boolean(this.db.prepare(statement).get(id, index));
   }
 
@@ -495,20 +500,29 @@ export class Ledger {
   }
 
   recordMonitoringBatch(
-    id: string, batch: number, branch: string, results: TestResult[][],
+    id: string, batch: number, results: { branch: string; rows: TestResult[][] }[],
   ): void {
-    const insert = this.db.prepare(`INSERT INTO monitoring_results
-      VALUES(?,?,?,?,?,?,?)`);
-    results.forEach((items, iteration) => items.forEach((item) => insert.run(
-      id, batch, branch, iteration, item.name, item.outcome, item.reason?.slice(0, 2000) ?? null,
-    )));
-    this.recordActivity(id);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const insert = this.db.prepare(`INSERT INTO monitoring_results
+        VALUES(?,?,?,?,?,?,?)`);
+      results.forEach((res) => {
+        res.rows.forEach((items, iteration) => items.forEach((item) => insert.run(
+          id, batch, res.branch, iteration, item.name, item.outcome, item.reason?.slice(0, 2000) ?? null,
+        )));
+      });
+      this.db.exec('COMMIT');
+      this.recordActivity(id);
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   monitoringFlakes(id: string): { name: string; failed: number; total: number }[] {
     return this.db.prepare(`
       SELECT name, SUM(outcome='failed') AS failed, COUNT(*) AS total
-      FROM monitoring_results WHERE run_id=? AND outcome IN ('passed','failed')
+      FROM monitoring_results WHERE run_id=? AND branch='original' AND outcome IN ('passed','failed')
       GROUP BY name HAVING SUM(outcome='failed')>0 AND SUM(outcome='passed')>0
       ORDER BY name COLLATE BINARY
     `).all(id) as { name: string; failed: number; total: number }[];
@@ -522,9 +536,9 @@ export class Ledger {
 
   monitoringBranchStats(id: string, branch: string, testName: string): { failed: number; total: number } {
     const row = this.db.prepare(`
-      SELECT SUM(outcome='failed') AS failed, COUNT(*) AS total
+      SELECT SUM(outcome='failed' OR outcome='infrastructure') AS failed, COUNT(*) AS total
       FROM monitoring_results
-      WHERE run_id=? AND branch=? AND name=? AND outcome IN ('passed','failed')
+      WHERE run_id=? AND branch=? AND (name=? OR name='__infrastructure__') AND outcome IN ('passed','failed','infrastructure')
     `).get(id, branch, testName) as { failed: number; total: number } | undefined;
     return { failed: row?.failed ?? 0, total: row?.total ?? 0 };
   }
