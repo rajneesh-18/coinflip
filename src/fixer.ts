@@ -103,11 +103,8 @@ export async function runFixer(options: {
       return { status: 'timed_out', output, changed: false, sessionId: session.id };
     }
     if (code !== 0 || finished.status !== 'succeeded') {
-      const permissionFailure = /"exit_classification"\s*:\s*"permission_fail"/.test(
-        finished.result?.stdout ?? '',
-      );
-      const changed = permissionFailure ? await options.changed() : false;
-      const early = permissionFailure && changed ? '\nworker stopped early' : '';
+      const changed = code === 1 ? await options.changed() : false;
+      const early = code === 1 && changed ? '\nworker stopped early' : '';
       return { status: 'failed', output: `${output}${early}`, changed, sessionId: session.id };
     }
     const changed = await options.changed();

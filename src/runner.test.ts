@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
-import { dockerArgs } from './docker-executor.js';
+import { dockerArgs, selectTestFiles } from './docker-executor.js';
 import { isInfrastructureExit, parseJUnit } from './junit.js';
 import { Ledger } from './ledger.js';
 import { executeBatch, loadCheckpoint, saveCheckpoint } from './runner.js';
@@ -19,10 +19,23 @@ test('docker arguments pass the full run id, readonly mount and image', () => {
     'coinflip-run-with-dashes-0-0',
     'run-with-dashes',
     'node:test',
+    undefined,
+    ['--import=./test-helpers/isolate-env.js'],
   );
   assert.equal(args[args.indexOf('--label') + 1], 'coinflip.run=run-with-dashes');
   assert.equal(args[args.indexOf('-v') + 1], '/workspace:/work:ro');
   assert.ok(args.includes('node:test'));
+  const nodeIndex = args.indexOf('node');
+  assert.deepEqual(args.slice(nodeIndex + 2, nodeIndex + 4), [
+    '--import=./test-helpers/isolate-env.js', '--test-reporter=junit',
+  ]);
+});
+
+test('saved test-file filters match worktree-prefixed proof paths', () => {
+  assert.deepEqual(selectTestFiles(
+    ['packages/demo/a.test.js', 'packages/demo/b.test.js'],
+    ['a.test.js'], 'packages/demo/a.test.js',
+  ), ['packages/demo/a.test.js']);
 });
 
 test('docker exit classification distinguishes test failures from infrastructure', () => {
@@ -160,6 +173,60 @@ test('SIGKILL after ledger commit before checkpoint recovers without rerunning',
 
 test('resume follows saved checkpoint even when completed batch is absent from ledger', async () => {
   await crashAndResume({ afterLedgerCommit: false, checkpointOnly: true });
+});
+
+test('CLI saves image and repeatable node/test-file options for resume', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'coinflip-run-config-'));
+  const target = join(directory, 'target');
+  const { mkdir, writeFile } = await import('node:fs/promises');
+  await mkdir(target);
+  await writeFile(join(target, 'a.test.js'), 'test("one", () => {});');
+  await writeFile(join(target, 'b.test.js'), 'test("two", () => {});');
+  const env = { ...process.env, COINFLIP_FAKE: '1', NODE_NO_WARNINGS: '1' };
+  const runId = 'saved-config';
+  try {
+    const args = [
+      'run', '--target', target, '--batches', '1', '--batch-size', '1',
+      '--run-id', runId, '--image', 'node:test-image', '--node-arg', '--import=./helper.js',
+      '--node-arg', '--conditions=development', '--test-file', 'a.test.js',
+      '--test-file', 'b.test.js',
+    ];
+    const started = spawnCli(directory, env, args);
+    assert.equal(await new Promise<number | null>((done) => started.once('close', done)), 0);
+    const ledger = new Ledger(join(directory, '.coinflip', 'ledger.sqlite'));
+    try {
+      assert.deepEqual(ledger.getRun(runId), {
+        id: runId, target, commitId: 'unknown', dirty: false, batches: 1, batchSize: 1,
+        kind: 'run', maxFlakes: 3, proveRuns: 300, image: 'node:test-image',
+        nodeArgs: ['--import=./helper.js', '--conditions=development'],
+        testFiles: ['a.test.js', 'b.test.js'],
+      });
+    } finally {
+      ledger.close();
+    }
+    const resumed = spawnCli(directory, env, ['resume', '--run-id', runId]);
+    assert.equal(await new Promise<number | null>((done) => resumed.once('close', done)), 0);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('CLI rejects test-file paths outside the target', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'coinflip-test-file-path-'));
+  const target = join(directory, 'target');
+  const { mkdir } = await import('node:fs/promises');
+  await mkdir(target);
+  try {
+    const child = spawnCli(directory, { ...process.env, COINFLIP_FAKE: '1' }, [
+      'hunt', '--target', target, '--run-id', 'bad-file', '--test-file', '../outside.test.js',
+    ]);
+    let stderr = '';
+    child.stderr?.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
+    assert.equal(await new Promise<number | null>((done) => child.once('close', done)), 1);
+    assert.match(stderr, /--test-file must be a relative path inside the target/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test('CLI rejects invalid run ids with a one-line failure', async () => {

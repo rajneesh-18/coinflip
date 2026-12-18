@@ -12,17 +12,26 @@ export function dockerArgs(
   runId: string,
   image = 'node:22-alpine',
   testFile?: string,
+  nodeArgs: string[] = [],
 ) {
   return [
     'run', '--rm', '--name', name, '--label', `coinflip.run=${runId}`,
     '--memory', '1g', '--cpus', '1', '--network', 'none',
     '-v', `${target}:/work:ro`, '-w', '/work', image, 'node', '--test',
-    '--test-reporter=junit', ...(testFile ? [testFile] : []),
+    ...nodeArgs, '--test-reporter=junit', ...(testFile ? [testFile] : []),
   ];
 }
 
 function tail(value: string, length = 600): string {
   return value.slice(-length).trim();
+}
+
+export function selectTestFiles(
+  discovered: string[], configured: string[], requested?: string,
+): string[] {
+  const allowed = configured.length === 0 ? discovered : discovered.filter((file) =>
+    configured.some((item) => file === item || file.endsWith(`/${item}`)));
+  return requested ? allowed.filter((file) => file === requested) : allowed;
 }
 
 export async function discoverTestFiles(target: string): Promise<string[]> {
@@ -55,7 +64,12 @@ function dockerRemove(name: string): Promise<void> {
 }
 
 export class DockerExecutor implements Executor {
-  constructor(private readonly image = 'node:22-alpine', private readonly timeoutMs = 120_000) {}
+  constructor(
+    private readonly image = 'node:22-alpine',
+    private readonly timeoutMs = 120_000,
+    private readonly nodeArgs: string[] = [],
+    private readonly testFiles: string[] = [],
+  ) {}
 
   async execute(
     target: string,
@@ -65,7 +79,7 @@ export class DockerExecutor implements Executor {
     testFile?: string,
   ): Promise<TestResult[]> {
     const discovered = await discoverTestFiles(target);
-    const files = testFile ? discovered.filter((file) => file === testFile) : discovered;
+    const files = selectTestFiles(discovered, this.testFiles, testFile);
     if (files.length === 0) throw new Error('infrastructure:no Node test files found');
     const results: TestResult[] = [];
     for (const [fileIndex, file] of files.entries()) {
@@ -91,7 +105,8 @@ export class DockerExecutor implements Executor {
       code: number | null;
       signal: NodeJS.Signals | null;
     }>((resolve) => {
-      const child = spawn(requireDocker(), dockerArgs(target, name, runId, this.image, `/work/${file}`), {
+      const args = dockerArgs(target, name, runId, this.image, `/work/${file}`, this.nodeArgs);
+      const child = spawn(requireDocker(), args, {
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       child.stdout?.on('data', (chunk: Buffer) => {

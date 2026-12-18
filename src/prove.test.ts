@@ -6,6 +6,65 @@ import { join } from 'node:path';
 import { Ledger } from './ledger.js';
 import { proveFix } from './prove.js';
 
+test('proof normalizes identities and exempts all detected failures', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'coinflip-proof-identities-'));
+  const ledger = new Ledger(join(directory, 'ledger.sqlite'));
+  ledger.createRun('identities', directory, 'commit', false, 1, 1);
+  ledger.recordBatch('identities', 0, [[
+    { name: 'a.test.js :: fixed', outcome: 'passed' },
+    { name: 'a.test.js :: fixed', outcome: 'failed' },
+    { name: 'a.test.js :: intermittent', outcome: 'passed' },
+    { name: 'a.test.js :: intermittent', outcome: 'failed' },
+    { name: 'a.test.js :: always-fails', outcome: 'failed' },
+    { name: 'a.test.js :: always-fails', outcome: 'failed' },
+  ]]);
+  try {
+    const originalFlakes = new Set(ledger.detectedFailures('identities').map((item) => item.name));
+    const result = await proveFix({
+      id: 'identities', testName: 'a.test.js :: fixed', testFile: 'package/a.test.js',
+      target: directory, proveRuns: 1, batchSize: 1, ledger, originalFlakes,
+      executor: { execute: async () => [
+        { name: 'package/a.test.js :: fixed', outcome: 'passed' },
+        { name: 'package/a.test.js :: intermittent', outcome: 'failed' },
+        { name: 'package/a.test.js :: always-fails', outcome: 'failed' },
+      ] },
+      writeLog: async () => undefined,
+    });
+    assert.equal(result.passed, true);
+    assert.deepEqual(ledger.proofResults('identities', 'a.test.js :: fixed', 1)
+      .map((item) => item.name), [
+      'a.test.js :: always-fails', 'a.test.js :: fixed', 'a.test.js :: intermittent',
+    ]);
+  } finally {
+    ledger.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('failed proof counts use the requested attempt number', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'coinflip-proof-attempt-'));
+  const ledger = new Ledger(join(directory, 'ledger.sqlite'));
+  ledger.createRun('attempts', directory, 'commit', false, 1, 1);
+  try {
+    const result = await proveFix({
+      id: 'attempts', testName: 'a.test.js :: fixed', testFile: 'a.test.js',
+      target: directory, proveRuns: 1, batchSize: 1, ledger,
+      originalFlakes: new Set(), attempt: 2,
+      executor: { execute: async () => [{
+        name: 'a.test.js :: fixed', outcome: 'failed', reason: 'still broken',
+      }] },
+      writeLog: async () => undefined,
+    });
+    assert.equal(result.afterCount, 1);
+    assert.match(result.reason, /still broken/);
+    assert.equal(ledger.proofResults('attempts', 'a.test.js :: fixed', 1).length, 0);
+    assert.equal(ledger.proofResults('attempts', 'a.test.js :: fixed', 2).length, 1);
+  } finally {
+    ledger.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test('proof batches are recorded once and ignore previously flaky neighbors', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'coinflip-proof-'));
   const ledger = new Ledger(join(directory, 'ledger.sqlite'));

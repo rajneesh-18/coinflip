@@ -1,0 +1,108 @@
+import { createHash } from 'node:crypto';
+import { writeFile } from 'node:fs/promises';
+import { mkdir, dirname, resolve, save, terminal, record, testFile, slug,
+  defaultFixer, previousDiff, escapePattern, shellQuote } from './phase-common.js';
+import type { HuntFlake, HuntPhaseContext } from './phase-common.js';
+import type { FixResult } from './fixer.js';
+import { stopRecordedWorker, workerRecordPath } from './worker-process.js';
+import { createWorktree, resetWorktree } from './worktrees.js';
+
+export async function fixPhase(
+  context: HuntPhaseContext, flake: HuntFlake, attempt: number,
+): Promise<void> {
+  await stopRecordedWorker(workerRecordPath(context.id));
+  if (terminal(context, flake, 'fix', attempt)) return;
+  const diagnosisPhase = context.ledger.phase(context.id, flake.name, 'diagnose', attempt);
+  if (!diagnosisPhase || diagnosisPhase.state !== 'completed') return;
+  const previous = attempt > 1
+    ? context.ledger.phase(context.id, flake.name, 'prove', attempt - 1) ??
+      context.ledger.phase(context.id, flake.name, 'inspect', attempt - 1) ??
+      context.ledger.phase(context.id, flake.name, 'fix', attempt - 1)
+    : undefined;
+  if (attempt > 1 && (!previous || !['rejected', 'failed'].includes(previous.state))) return;
+  const started = Date.now();
+  const phase = record(flake, 'fix', attempt);
+  context.ledger.setPhase(context.id, phase);
+  try {
+    await context.beforePhase?.('fix', flake, attempt);
+    const base = context.ledger.getRun(context.id)?.commitId;
+    if (!base) throw new Error(`Run ${context.id} has no recorded commit`);
+    const tree = createWorktree({ target: context.target, runId: context.id,
+      testName: flake.name, commitId: base });
+    resetWorktree(tree);
+    const diagnosis = JSON.parse(diagnosisPhase.verdict) as {
+      diagnosis: { cause: string; evidence: string[]; suggestedFix: string };
+    };
+    const previousReason = attempt > 1
+      ? previous?.verdict.split('\nPrevious diff:\n')[0] ?? '' : '';
+    const previousProof = attempt > 1
+      ? context.ledger.proofResults(context.id, flake.name, attempt - 1) : [];
+    const failedProof = previousProof.filter((item) => item.outcome === 'failed');
+    const previousInspect = attempt > 1
+      ? context.ledger.phase(context.id, flake.name, 'inspect', attempt - 1) : undefined;
+    const rejectedDiff = previousInspect?.verdict.split('\nPrevious diff:\n')[1] ?? '';
+    const oldDiff = previousDiff(context, previousInspect?.commitId) || rejectedDiff;
+    const separator = flake.name.indexOf(' :: ');
+    const testLabel = separator < 0 ? flake.name :
+      flake.name.slice(separator + 4).replaceAll(' :: ', ' > ');
+    const pattern = `^${escapePattern(testLabel)}$`;
+    const run = context.ledger.getRun(context.id);
+    const nodeArgs = run?.nodeArgs.map((value) => ` ${shellQuote(value)}`).join('') ?? '';
+    const file = shellQuote(testFile(flake.name));
+    const command = `node --test${nodeArgs} --test-name-pattern=${shellQuote(pattern)} ${file}`;
+    const nameHash = createHash('sha256').update(flake.name).digest('hex').slice(0, 10);
+    const briefPath = resolve('.coinflip', 'work', context.id,
+      `${attempt}-${slug(flake.name)}-${nameHash}.md`);
+    await mkdir(dirname(briefPath), { recursive: true });
+    const brief = [
+      `Repair flaky test ${flake.name}.`, `Diagnosis: ${diagnosis.diagnosis.cause}`,
+      `Evidence: ${diagnosis.diagnosis.evidence.join('; ')}`,
+      `Suggested fix: ${diagnosis.diagnosis.suggestedFix}`,
+      `Previous rejection: ${previousReason || 'none'}`,
+      `Previous proof: ${failedProof.length} of ${previousProof.length} runs failed.`,
+      `Failure message: ${failedProof[0]?.reason ?? 'none recorded'}`,
+      `Previous diff:\n${oldDiff || 'none recorded'}`,
+      attempt > 1 ? 'The same fix failed before; try a different cause.' : '',
+      'Fix the cause with the smallest safe change. Keep every test and assertion. ' +
+      'Do not skip tests, add retries, or change other files. Other tests in the file may ' +
+      'be flaky; they are not your job. Check only this test with the exact command: ' +
+      `\`${command}\`. Do not create or delete files, use git, or run anything else.`,
+    ].join('\n');
+    await writeFile(briefPath, brief);
+    const fixer = context.fixer ?? defaultFixer;
+    let result: FixResult;
+    const delays = [60_000, 120_000, 240_000, 480_000, 900_000];
+    let delayIndex = 0;
+    while (true) {
+      result = await fixer({ worktree: tree.path, briefPath, testName: flake.name, attempt });
+      if (result.status !== 'connection_lost') break;
+      if (delayIndex >= delays.length) {
+        phase.state = 'interrupted';
+        phase.verdict = 'connection lost; run can be resumed';
+        await save(context, phase, started);
+        throw new Error(`Worker connection lost; run ${context.id} can be resumed`);
+      }
+      const delay = delays[delayIndex++];
+      await (context.connectionDelay ?? ((milliseconds) =>
+        new Promise((done) => setTimeout(done, milliseconds))))(delay);
+    }
+    if (result.status === 'usage_limit') {
+      phase.state = 'interrupted';
+      phase.verdict = 'usage_limit';
+      await save(context, phase, started);
+      throw new Error(`Usage limit reached; run ${context.id} can be resumed`);
+    }
+    phase.state = result.changed && ['finished', 'failed'].includes(result.status)
+      ? 'completed' : 'failed';
+    if (result.output.includes('worker stopped early')) phase.flags = ['worker stopped early'];
+    phase.verdict = result.output || result.status;
+    await save(context, phase, started);
+  } catch (error) {
+    if (phase.state === 'running') {
+      phase.verdict = error instanceof Error ? error.message : String(error);
+      await save(context, phase, started);
+    }
+    throw error;
+  }
+}
+

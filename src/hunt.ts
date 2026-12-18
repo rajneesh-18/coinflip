@@ -24,6 +24,8 @@ export interface HuntOptions {
   maxFlakes: number;
   proveRuns: number;
   image?: string;
+  nodeArgs?: string[];
+  testFiles?: string[];
   ledger: Ledger;
   executor: Executor;
   resume?: boolean;
@@ -31,6 +33,7 @@ export interface HuntOptions {
   fixer?: HuntPhaseContext['fixer'];
   modelReview?: ModelReview;
   beforePhase?: HuntPhaseContext['beforePhase'];
+  connectionDelay?: HuntPhaseContext['connectionDelay'];
 }
 
 interface PhaseInput {
@@ -70,10 +73,10 @@ function phaseTool(
 function huntWorkflow(maxFlakes: number, tool: ToolDefinition) {
   const steps = [];
   for (let slot = 0; slot < maxFlakes; slot += 1) {
-    steps.push(toolStep(`hunt-${slot}-diagnose`, tool, {
-      arguments: { slot, phase: 'diagnose', attempt: 1 },
-    }));
     for (let attempt = 1; attempt <= 3; attempt += 1) {
+      steps.push(toolStep(`hunt-${slot}-diagnose-${attempt}`, tool, {
+        arguments: { slot, phase: 'diagnose', attempt },
+      }));
       for (const phase of ['fix', 'inspect', 'prove']) {
         steps.push(toolStep(`hunt-${slot}-${phase}-${attempt}`, tool, {
           arguments: { slot, phase, attempt },
@@ -93,7 +96,9 @@ export async function runHunt(options: HuntOptions): Promise<void> {
       const base = options.ledger.getRun(options.id)?.commitId;
       if (!base) throw new Error(`Run ${options.id} has no recorded commit`);
       for (const flake of options.ledger.savedFlakes(options.id)) {
-        const inspection = options.ledger.phase(options.id, flake.name, 'inspect', 1);
+        const inspections = [3, 2, 1].map((attempt) =>
+          options.ledger.phase(options.id, flake.name, 'inspect', attempt));
+        const inspection = inspections.find((phase) => phase !== undefined);
         const tree = createWorktree({
           target: options.target, runId: options.id, testName: flake.name,
           commitId: inspection?.commitId ?? base, preserveExisting: true,
@@ -112,6 +117,7 @@ export async function runHunt(options: HuntOptions): Promise<void> {
       id: options.id, target: options.target, batches: options.batches,
       batchSize: options.batchSize, ledger: options.ledger, executor: options.executor,
       runKind: 'hunt', maxFlakes: options.maxFlakes, proveRuns: options.proveRuns,
+      image: options.image, nodeArgs: options.nodeArgs, testFiles: options.testFiles,
     });
   } else {
     await runBatches({
@@ -137,6 +143,7 @@ export async function runHunt(options: HuntOptions): Promise<void> {
     ...(options.fixer ? { fixer: options.fixer } : {}),
     ...(options.modelReview ? { modelReview: options.modelReview } : {}),
     ...(options.beforePhase ? { beforePhase: options.beforePhase } : {}),
+    ...(options.connectionDelay ? { connectionDelay: options.connectionDelay } : {}),
   };
   const tool = phaseTool(context, flakes);
   const workflow = huntWorkflow(options.maxFlakes, tool);

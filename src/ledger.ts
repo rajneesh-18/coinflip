@@ -31,6 +31,9 @@ export interface RunRecord {
   kind: 'run' | 'hunt';
   maxFlakes: number;
   proveRuns: number;
+  image: string;
+  nodeArgs: string[];
+  testFiles: string[];
 }
 
 export class Ledger {
@@ -45,7 +48,9 @@ export class Ledger {
         id TEXT PRIMARY KEY, target TEXT NOT NULL, commit_id TEXT NOT NULL,
         dirty INTEGER NOT NULL DEFAULT 0, batches INTEGER NOT NULL, batch_size INTEGER NOT NULL,
         kind TEXT NOT NULL DEFAULT 'run', max_flakes INTEGER NOT NULL DEFAULT 3,
-        prove_runs INTEGER NOT NULL DEFAULT 300
+        prove_runs INTEGER NOT NULL DEFAULT 300,
+        image TEXT NOT NULL DEFAULT 'node:22-alpine',
+        node_args TEXT NOT NULL DEFAULT '[]', test_files TEXT NOT NULL DEFAULT '[]'
       );
       CREATE TABLE IF NOT EXISTS batches (
         run_id TEXT NOT NULL, batch_index INTEGER NOT NULL, PRIMARY KEY(run_id, batch_index)
@@ -95,6 +100,9 @@ export class Ledger {
     this.ensureColumn('runs', 'kind', "TEXT NOT NULL DEFAULT 'run'");
     this.ensureColumn('runs', 'max_flakes', 'INTEGER NOT NULL DEFAULT 3');
     this.ensureColumn('runs', 'prove_runs', 'INTEGER NOT NULL DEFAULT 300');
+    this.ensureColumn('runs', 'image', "TEXT NOT NULL DEFAULT 'node:22-alpine'");
+    this.ensureColumn('runs', 'node_args', "TEXT NOT NULL DEFAULT '[]'");
+    this.ensureColumn('runs', 'test_files', "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn('results', 'reason', 'TEXT');
   }
 
@@ -144,22 +152,34 @@ export class Ledger {
     dirty: boolean,
     batches: number,
     size: number,
-    options: { kind?: 'run' | 'hunt'; maxFlakes?: number; proveRuns?: number } = {},
+    options: {
+      kind?: 'run' | 'hunt'; maxFlakes?: number; proveRuns?: number;
+      image?: string; nodeArgs?: string[]; testFiles?: string[];
+    } = {},
   ): void {
     this.db.prepare(`
-      INSERT INTO runs(id,target,commit_id,dirty,batches,batch_size,kind,max_flakes,prove_runs)
-      VALUES(?,?,?,?,?,?,?,?,?)
+      INSERT INTO runs(id,target,commit_id,dirty,batches,batch_size,kind,max_flakes,prove_runs,
+        image,node_args,test_files) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
     `).run(id, target, commitId, Number(dirty), batches, size,
-      options.kind ?? 'run', options.maxFlakes ?? 3, options.proveRuns ?? 300);
+      options.kind ?? 'run', options.maxFlakes ?? 3, options.proveRuns ?? 300,
+      options.image ?? 'node:22-alpine', JSON.stringify(options.nodeArgs ?? []),
+      JSON.stringify(options.testFiles ?? []));
   }
 
   getRun(id: string): RunRecord | undefined {
     const row = this.db.prepare(`
       SELECT id, target, commit_id AS commitId, dirty, batches, batch_size AS batchSize,
-        kind, max_flakes AS maxFlakes, prove_runs AS proveRuns
+        kind, max_flakes AS maxFlakes, prove_runs AS proveRuns, image,
+        node_args AS nodeArgs, test_files AS testFiles
       FROM runs WHERE id=?
-    `).get(id) as (Omit<RunRecord, 'dirty'> & { dirty: number }) | undefined;
-    return row ? { ...row, dirty: Boolean(row.dirty) } : undefined;
+    `).get(id) as (Omit<RunRecord, 'dirty' | 'nodeArgs' | 'testFiles'> & {
+      dirty: number; nodeArgs: string; testFiles: string;
+    }) | undefined;
+    return row ? {
+      ...row, dirty: Boolean(row.dirty),
+      nodeArgs: JSON.parse(row.nodeArgs) as string[],
+      testFiles: JSON.parse(row.testFiles) as string[],
+    } : undefined;
   }
 
   hasBatch(id: string, index: number): boolean {
@@ -183,6 +203,15 @@ export class Ledger {
       this.db.exec('ROLLBACK');
       throw error;
     }
+  }
+
+  detectedFailures(id: string): { name: string; failed: number; total: number }[] {
+    return this.db.prepare(`
+      SELECT name, SUM(outcome='failed') AS failed, COUNT(*) AS total
+      FROM results WHERE run_id=? AND outcome IN ('passed','failed')
+      GROUP BY name HAVING SUM(outcome='failed')>0
+      ORDER BY name COLLATE BINARY
+    `).all(id) as { name: string; failed: number; total: number }[];
   }
 
   flaky(id: string): { name: string; failed: number; total: number }[] {

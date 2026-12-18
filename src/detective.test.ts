@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { diagnose, detectiveModels } from './detective.js';
+import { resetModelTimeouts } from './model-client.js';
 
 const input = {
   testIdentity: 'a.test.js :: flaky', failureCount: 2, totalRuns: 10,
@@ -11,9 +12,11 @@ const valid = JSON.stringify({
 });
 
 function withKey(callback: () => Promise<void>): Promise<void> {
+  resetModelTimeouts();
   const original = process.env.GEMINI_API_KEY;
   process.env.GEMINI_API_KEY = 'secret-key-value';
   return callback().finally(() => {
+    resetModelTimeouts();
     if (original === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = original;
   });
@@ -52,6 +55,22 @@ test('Detective enforces a hard timeout and falls through to the next model', as
     }, async () => undefined, 5);
     assert.deepEqual(used, detectiveModels.slice(0, 2));
     assert.equal(result.model, detectiveModels[1]);
+  });
+});
+
+test('Detective retries 429 once and logs redacted skipped-model reasons', async () => {
+  await withKey(async () => {
+    let calls = 0;
+    const skipped: string[] = [];
+    const result = await diagnose(input, async (_model, _prompt, key) => {
+      calls += 1;
+      if (calls === 1) throw new Error(`HTTP 429 secret ${key}`);
+      return valid;
+    }, async () => undefined, 1000, (_model, reason) => { skipped.push(reason); });
+    assert.equal(result.modelUsed, true);
+    assert.equal(calls, 2);
+    assert.ok(skipped.some((reason) => reason.includes('retryable response')));
+    assert.doesNotMatch(skipped.join(' '), /secret-key-value/);
   });
 });
 

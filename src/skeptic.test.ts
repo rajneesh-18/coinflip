@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { inspectDiff, reviewDiff } from './skeptic.js';
+import { inspectDiff, reviewDiff, skepticPrompt } from './skeptic.js';
 
 const header = 'diff --git a/tests/a.test.js b/tests/a.test.js\n' +
   '--- a/tests/a.test.js\n+++ b/tests/a.test.js\n@@ -1 +1 @@\n';
@@ -53,10 +53,33 @@ test('model rejection cannot override a deterministic rejection', async () => {
   assert.equal(called, false);
 });
 
+test('Skeptic prompt specifies JSON, diagnosis, and review criteria', () => {
+  const prompt = skepticPrompt('patch', 'test source', 'recorded race diagnosis');
+  assert.match(prompt, /"verdict":"accept"\|"reject"/);
+  assert.match(prompt, /fixes the recorded cause/);
+  assert.match(prompt, /weakens or changes what the test checks/);
+  assert.match(prompt, /hides the failure/);
+  assert.match(prompt, /recorded race diagnosis/);
+});
+
+test('reviewDiff passes the diagnosis to model review and preserves skip flags', async () => {
+  let received = '';
+  const result = await reviewDiff(`${header}+const value = 3;\n`, 'tests',
+    async (_diff, _source, diagnosis) => {
+      received = diagnosis ?? '';
+      return { verdict: 'accept', reason: 'ok', model: 'reviewer' };
+    }, 'test', 'diagnosed race');
+  assert.equal(received, 'diagnosed race');
+  assert.equal(result.verdict, 'accept');
+});
+
 test('honest diff goes through model review and records skipped when absent', async () => {
   const diff = `${header}+const value = 2;\n`;
-  const skipped = await reviewDiff(diff, 'tests');
+  const skips: string[] = [];
+  const skipped = await reviewDiff(diff, 'tests', undefined, '', '',
+    (model) => { skips.push(model); });
   assert.equal(skipped.reason, 'model review skipped');
+  assert.deepEqual(skips.length, 2);
   const reviewed = await reviewDiff(diff, 'tests', async () => ({
     verdict: 'reject', reason: 'concern', model: 'review-model',
   }));

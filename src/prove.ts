@@ -54,13 +54,12 @@ export async function proveFix(options: {
             const all = await options.executor.execute(
               options.target, options.id, batch, iteration, options.testFile,
             );
-            const separator = options.testName.indexOf(' :: ');
-            const identity = separator < 0
-              ? options.testName
-              : options.testName.slice(separator);
-            items.push(all.filter((item) =>
-              item.name.startsWith(`${options.testFile} ::`)).map((item) =>
-              item.name.endsWith(identity) ? { ...item, name: options.testName } : item));
+            const originalFile = options.testName.split(' :: ')[0] ?? options.testName;
+            const normalized = all.map((item) => item.name.startsWith(`${options.testFile} ::`)
+              ? { ...item, name: `${originalFile}${item.name.slice(options.testFile.length)}` }
+              : item);
+            items.push(normalized.filter((item) =>
+              item.name.startsWith(`${originalFile} ::`)));
           } catch (error) {
             const reason = error instanceof Error ? error.message : String(error);
             items.push([{ name: '__infrastructure__', outcome: 'infrastructure', reason }]);
@@ -82,12 +81,17 @@ export async function proveFix(options: {
     if (failingFixed) {
       const failureReason = failingFixed.reason ?? 'test failed';
       await writeLog(options.id, `prove failed ${options.testName}: ${failureReason}`);
-      const proof = options.ledger.proofResults(options.id, options.testName);
+      const proof = options.ledger.proofResults(
+        options.id, options.testName, options.attempt ?? 1,
+      );
       const afterCount = proof.filter((item) =>
         item.name === options.testName && item.outcome === 'failed').length;
       const runs = proof.filter((item) =>
         item.name === options.testName && item.outcome !== 'infrastructure').length;
-      return { passed: false, runs, beforeCount, afterCount, reason: 'fixed test failed' };
+      return {
+        passed: false, runs, beforeCount, afterCount,
+        reason: `fixed test failed: ${failureReason}; ${afterCount} of ${runs} runs failed`,
+      };
     }
     await writeLog(options.id, `prove batch ${batch} recorded for ${options.testName}`);
     batch += 1;

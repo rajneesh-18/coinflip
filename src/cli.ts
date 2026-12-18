@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { existsSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { Ledger } from './ledger.js';
 import { DockerExecutor, FakeExecutor } from './executor.js';
 import { runBatches } from './runner.js';
@@ -10,6 +10,25 @@ import { log } from './log.js';
 function argument(args: string[], key: string, fallback = ''): string {
   const index = args.indexOf(key);
   return index < 0 ? fallback : args[index + 1] ?? fallback;
+}
+
+function repeatedArguments(args: string[], key: string): string[] {
+  const values: string[] = [];
+  for (let index = 0; index < args.length; index += 1) {
+    if (args[index] === key && args[index + 1]) values.push(args[index + 1]!);
+  }
+  return values;
+}
+
+function validateTestFiles(target: string, files: string[]): void {
+  for (const file of files) {
+    const resolved = resolve(target, file);
+    const inside = relative(target, resolved);
+    if (!file || isAbsolute(file) || inside === '..' || inside.startsWith(`..${sep}`) ||
+      isAbsolute(inside)) {
+      throw new Error(`--test-file must be a relative path inside the target: ${file}`);
+    }
+  }
 }
 
 function validateRunId(id: string): void {
@@ -43,11 +62,15 @@ async function main(): Promise<void> {
       const batchSize = positiveInteger(argument(args, '--batch-size', '25'), '--batch-size');
       const maxFlakes = positiveInteger(argument(args, '--max-flakes', '3'), '--max-flakes');
       const proveRuns = positiveInteger(argument(args, '--prove-runs', '300'), '--prove-runs');
+      const image = argument(args, '--image', 'node:22-alpine');
+      const nodeArgs = repeatedArguments(args, '--node-arg');
+      const testFiles = repeatedArguments(args, '--test-file');
+      validateTestFiles(target, testFiles);
       if (ledger.getRun(id)) throw new Error(`Run ${id} already exists; use resume`);
       await log(id, 'hunt start');
       await runHunt({
-        id, target, batches, batchSize, maxFlakes, proveRuns, ledger,
-        executor: makeExecutor(args),
+        id, target, batches, batchSize, maxFlakes, proveRuns, image, nodeArgs, testFiles,
+        ledger, executor: makeExecutor({ image, nodeArgs, testFiles }),
       });
     } else if (command === 'run') {
       const targetArgument = argument(args, '--target');
@@ -57,18 +80,27 @@ async function main(): Promise<void> {
       const batches = positiveInteger(argument(args, '--batches', '1'), '--batches');
       const batchSize = positiveInteger(argument(args, '--batch-size', '25'), '--batch-size');
       if (ledger.getRun(id)) throw new Error(`Run ${id} already exists; use resume`);
-      const executor = makeExecutor(args);
+      const image = argument(args, '--image', 'node:22-alpine');
+      const nodeArgs = repeatedArguments(args, '--node-arg');
+      const testFiles = repeatedArguments(args, '--test-file');
+      validateTestFiles(target, testFiles);
+      const executor = makeExecutor({ image, nodeArgs, testFiles });
       await log(id, 'start');
-      await runBatches({ id, target, batches, batchSize, ledger, executor });
+      await runBatches({
+        id, target, batches, batchSize, ledger, executor, image, nodeArgs, testFiles,
+      });
     } else if (command === 'resume') {
       const run = ledger.getRun(id);
       if (!run) throw new Error(`Unknown run: ${id}`);
-      const executor = makeExecutor(args);
+      const executor = makeExecutor({
+        image: run.image, nodeArgs: run.nodeArgs, testFiles: run.testFiles,
+      });
       if (run.kind === 'hunt') {
         await runHunt({
           id, target: run.target, batches: run.batches, batchSize: run.batchSize,
           maxFlakes: run.maxFlakes,
-          proveRuns: run.proveRuns,
+          proveRuns: run.proveRuns, image: run.image,
+          nodeArgs: run.nodeArgs, testFiles: run.testFiles,
           ledger, executor, resume: true,
         });
       } else {
@@ -94,7 +126,9 @@ async function main(): Promise<void> {
   }
 }
 
-function makeExecutor(args: string[]) {
+function makeExecutor(config: {
+  image: string; nodeArgs: string[]; testFiles: string[];
+}) {
   if (process.env.COINFLIP_FAKE === '1') {
     return new FakeExecutor(
       [],
@@ -102,7 +136,7 @@ function makeExecutor(args: string[]) {
       Number(process.env.COINFLIP_FAKE_DELAY ?? 0),
     );
   }
-  return new DockerExecutor(argument(args, '--image', 'node:22-alpine'));
+  return new DockerExecutor(config.image, 120_000, config.nodeArgs, config.testFiles);
 }
 
 main().catch((error: unknown) => {

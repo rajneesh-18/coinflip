@@ -21,6 +21,7 @@ test('batch idempotence and mixed outcome flake detection', () => {
   ledger.recordBatch('r', 0, [[{ name: 'x', outcome: 'failed' }]]);
   assert.equal(ledger.progress('r').results, 3);
   const flaky = ledger.flaky('r');
+  assert.equal(ledger.detectedFailures('r').length, 1);
   assert.equal(flaky.length, 1);
   assert.equal(flaky[0]?.name, 'x');
   assert.equal(flaky[0]?.failed, 1);

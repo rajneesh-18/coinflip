@@ -32,6 +32,10 @@ if (settings.mode === 'permission') {
   process.exit(1);
 }
 if (settings.mode === 'nonzero') process.exit(1);
+if (settings.mode === 'nonzero-changed') {
+  writeFileSync(join(root, 'changed'), 'yes');
+  process.exit(1);
+}
 if (settings.mode === 'success' || settings.mode === 'retry') {
   writeFileSync(join(root, 'changed'), 'yes');
 }
@@ -133,6 +137,18 @@ test('fixer recognizes empty diff, connection retry, timeout and usage limit', a
   const usage = await setup('usage');
   try { assert.equal((await execute(usage)).status, 'usage_limit'); }
   finally { await cleanup(usage); }
+});
+
+test('any exit 1 with changed work is marked worker stopped early', async () => {
+  const value = await setup('nonzero-changed');
+  try {
+    const result = await execute(value);
+    assert.equal(result.status, 'failed');
+    assert.equal(result.changed, true);
+    assert.match(result.output, /worker stopped early/);
+  } finally {
+    await cleanup(value);
+  }
 });
 
 test('permission failure preserves changed work and ignores unchanged work', async () => {

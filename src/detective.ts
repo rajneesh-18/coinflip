@@ -1,7 +1,7 @@
 import {
-  callModel, MODEL_ORDER, MODEL_RETRYABLE, MODEL_RETRY_DELAY_MS, MODEL_TIMEOUT_MS,
-  parseModelJson, redactKey,
+  callModel, callModelsInOrder, MODEL_ORDER, redactKey,
 } from './model-client.js';
+import type { ModelSkip } from './model-client.js';
 
 export interface DiagnosisInput {
   testIdentity: string;
@@ -74,42 +74,28 @@ function fallback(input: DiagnosisInput): Diagnosis {
 export async function diagnose(
   input: DiagnosisInput,
   call: DiagnoseCall = callOmegaModel,
-  wait: (ms: number) => Promise<void> = (ms) => new Promise((done) => setTimeout(done, ms)),
-  timeoutMs = MODEL_TIMEOUT_MS,
+  wait?: (ms: number) => Promise<void>,
+  timeoutMs?: number,
+  onSkip?: ModelSkip,
 ): Promise<DiagnosisResult> {
   const key = process.env.GEMINI_API_KEY ?? '';
-  if (!key) return { diagnosis: fallback(input), model: 'none', modelUsed: false };
-  const prompt = promptFor(input);
-  for (const modelName of MODELS) {
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-      try {
-        const response = await Promise.race([
-          call(modelName, prompt, key, controller.signal),
-          new Promise<never>((_, reject) => controller.signal.addEventListener(
-            'abort', () => reject(new Error('model call timed out')), { once: true })),
-        ]);
-        try {
-          return { diagnosis: validate(parseModelJson(response)), model: modelName, modelUsed: true };
-        } catch {
-          if (attempt === 0) continue;
-          break;
-        }
-      } catch (error) {
-        const message = sanitized(error, key).message;
-        const retryable = MODEL_RETRYABLE.test(message);
-        if (retryable && attempt === 0) {
-          await wait(MODEL_RETRY_DELAY_MS);
-          continue;
-        }
-        break;
-      } finally {
-        clearTimeout(timer);
-      }
-    }
+  if (!key) {
+    for (const model of MODELS) await onSkip?.(model, 'GEMINI_API_KEY is unavailable');
+    return { diagnosis: fallback(input), model: 'none', modelUsed: false };
   }
-  return { diagnosis: fallback(input), model: 'none', modelUsed: false };
+  try {
+    const response = await callModelsInOrder({
+      prompt: promptFor(input), key, agentName: 'Coinflip Detective',
+      instructions: 'Diagnose flaky tests. Output a single JSON object only.',
+      validate, call: async (model, _agent, _instructions, promptText, apiKey, signal) =>
+        call(model, promptText, apiKey, signal),
+      models: MODELS, wait, timeoutMs, onSkip,
+    });
+    return { diagnosis: response.value, model: response.model, modelUsed: true };
+  } catch (error) {
+    sanitized(error, key);
+    return { diagnosis: fallback(input), model: 'none', modelUsed: false };
+  }
 }
 
 export const detectiveModels = MODELS;

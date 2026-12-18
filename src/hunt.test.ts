@@ -75,15 +75,18 @@ function options(value: Fixture, testExecutor: Executor, overrides: {
   maxFlakes?: number;
   beforePhase?: (name: string, flake: { name: string; failed: number; total: number },
     attempt: number) => Promise<void>;
+  connectionDelay?: (milliseconds: number) => Promise<void>;
+  diagnoseCall?: (model: string, prompt: string, key: string, signal?: AbortSignal) =>
+    Promise<string>;
 } = {}) {
   process.env.GEMINI_API_KEY = 'test-key';
   return {
     id: value.id, target: value.target, batches: 1, batchSize: 2,
     maxFlakes: overrides.maxFlakes ?? 1,
     proveRuns: 1, ledger: value.ledger, executor: testExecutor,
-    diagnoseCall: async () => JSON.stringify({
+    diagnoseCall: overrides.diagnoseCall ?? (async () => JSON.stringify({
       cause: 'timing', evidence: ['intermittent'], suggestedFix: 'make stable', category: 'race',
-    }),
+    })),
     fixer: overrides.fixer ?? (async ({ worktree }) => {
       await writeFile(join(worktree, 'package', 'bug.js'), 'export const value = 1;\n');
       return { status: 'finished', output: '', changed: true, sessionId: 'fake' };
@@ -92,6 +95,7 @@ function options(value: Fixture, testExecutor: Executor, overrides: {
       verdict: 'accept' as const, reason: 'approved', model: 'fake-review',
     })),
     beforePhase: overrides.beforePhase,
+    connectionDelay: overrides.connectionDelay,
   };
 }
 
@@ -158,7 +162,8 @@ test('rejected fix is retried with saved feedback, then proven', async () => {
       JSON.stringify({ phases: value.ledger.phases(value.id),
         proofs: value.ledger.proofResults(value.id, 'bug.test.js :: flaky', 1) }));
     assert.match(briefs[1] ?? '', /skipped, todo, or only test/);
-    assert.ok(briefs[0]?.endsWith('Do not create or delete files, use git, or run anything else.'));
+    assert.ok(briefs[0]?.endsWith(
+      'Do not create or delete files, use git, or run anything else.'));
   } finally {
     if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = oldKey;
@@ -170,16 +175,109 @@ test('proof can fail once and the next attempt can pass', async () => {
   const value = await fixture();
   const oldKey = process.env.GEMINI_API_KEY;
   let proofCalls = 0;
+  const briefs: string[] = [];
+  const diagnosisPrompts: string[] = [];
   try {
     await run(value, executor(['bug.test.js :: flaky'], () => {
       proofCalls += 1;
       return proofCalls === 1 ? 'failed' : 'passed';
-    }));
+    }), {
+      diagnoseCall: async (_model, prompt) => {
+        diagnosisPrompts.push(prompt);
+        return JSON.stringify({ cause: 'timing', evidence: ['intermittent'],
+          suggestedFix: 'make stable', category: 'race' });
+      },
+      fixer: async ({ worktree, briefPath }) => {
+        briefs.push(await readFile(briefPath, 'utf8'));
+        await writeFile(join(worktree, 'package', 'bug.js'), 'export const value = 1;\\n');
+        return { status: 'finished', output: '', changed: true, sessionId: 'fake' };
+      },
+    });
     assert.equal(value.ledger.outcome(value.id, 'bug.test.js :: flaky'), 'fixed');
     assert.equal(value.ledger.phase(value.id, 'bug.test.js :: flaky', 'prove', 1)?.state,
       'failed');
     assert.equal(value.ledger.phase(value.id, 'bug.test.js :: flaky', 'prove', 2)?.state,
       'completed');
+    assert.ok((briefs[0] ?? '').includes(
+      "--test-name-pattern='^flaky$' 'bug.test.js'"));
+    assert.match(briefs[1] ?? '', /Failure message: still flaky/);
+    assert.match(briefs[1] ?? '', /1 of 1 runs failed/);
+    assert.match(briefs[1] ?? '', /Previous diff:[\s\S]*bug.js/);
+    assert.match(briefs[1] ?? '', /try a different cause/);
+    assert.equal(diagnosisPrompts.length, 2);
+    assert.match(diagnosisPrompts[1] ?? '', /still flaky/);
+  } finally {
+    if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = oldKey;
+    await cleanup(value);
+  }
+});
+
+test('lost worker connections retry the same attempt with injectable backoff', async () => {
+  const value = await fixture();
+  const oldKey = process.env.GEMINI_API_KEY;
+  const delays: number[] = [];
+  let calls = 0;
+  try {
+    await run(value, executor(['bug.test.js :: flaky']), {
+      connectionDelay: async (milliseconds) => { delays.push(milliseconds); },
+      fixer: async ({ worktree }) => {
+        calls += 1;
+        if (calls === 1) {
+          return { status: 'connection_lost', output: 'worker exited 75',
+            changed: false, sessionId: 'fake' };
+        }
+        await writeFile(join(worktree, 'package', 'bug.js'), 'export const value = 1;\\n');
+        return { status: 'finished', output: '', changed: true, sessionId: 'fake' };
+      },
+    });
+    assert.equal(calls, 2);
+    assert.deepEqual(delays, [60_000]);
+    assert.equal(value.ledger.phase(value.id, 'bug.test.js :: flaky', 'fix', 1)?.state,
+      'completed');
+    assert.equal(value.ledger.outcome(value.id, 'bug.test.js :: flaky'), 'fixed');
+  } finally {
+    if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = oldKey;
+    await cleanup(value);
+  }
+});
+
+test('exhausted worker connection retries interrupt resumably after thirty minutes', async () => {
+  const value = await fixture();
+  const oldKey = process.env.GEMINI_API_KEY;
+  const delays: number[] = [];
+  let calls = 0;
+  try {
+    await assert.rejects(run(value, executor(['bug.test.js :: flaky']), {
+      connectionDelay: async (milliseconds) => { delays.push(milliseconds); },
+      fixer: async () => {
+        calls += 1;
+        return { status: 'connection_lost', output: 'worker exited 75',
+          changed: false, sessionId: 'fake' };
+      },
+    }), /can be resumed/);
+    assert.equal(calls, 6);
+    assert.deepEqual(delays, [60_000, 120_000, 240_000, 480_000, 900_000]);
+    assert.equal(delays.reduce((sum, delay) => sum + delay, 0), 30 * 60_000);
+    assert.equal(value.ledger.phase(value.id, 'bug.test.js :: flaky', 'fix', 1)?.state,
+      'interrupted');
+  } finally {
+    if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = oldKey;
+    await cleanup(value);
+  }
+});
+
+test('model review skips are recorded as visible phase flags', async () => {
+  const value = await fixture();
+  const oldKey = process.env.GEMINI_API_KEY;
+  try {
+    await run(value, executor(['bug.test.js :: flaky']), {
+      modelReview: async () => { throw new Error('reviewer unavailable'); },
+    });
+    const inspection = value.ledger.phase(value.id, 'bug.test.js :: flaky', 'inspect', 1);
+    assert.ok(inspection?.flags.includes('model review skipped'));
   } finally {
     if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = oldKey;
