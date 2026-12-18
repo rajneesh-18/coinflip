@@ -8,6 +8,7 @@ import { diagnose, type DiagnoseCall } from './detective.js';
 import { runFixer, type FixResult } from './fixer.js';
 import { log } from './log.js';
 import { proveFix } from './prove.js';
+import { stopRecordedWorker, workerRecordPath } from './worker-process.js';
 import { geminiReview, getDiff, reviewDiff, type ModelReview } from './skeptic.js';
 import {
   commitWorktree, createWorktree, resetWorktree, targetRelativePath, worktreeHead,
@@ -42,7 +43,9 @@ function terminal(context: HuntPhaseContext, flake: HuntFlake, name: string, att
   return saved && ['completed', 'rejected', 'failed'].includes(saved.state) ? saved : undefined;
 }
 
-async function save(context: HuntPhaseContext, phase: PhaseRecord, started: number): Promise<void> {
+async function save(
+  context: HuntPhaseContext, phase: PhaseRecord, started: number,
+): Promise<void> {
   phase.durationMs = Date.now() - started;
   context.ledger.setPhase(context.id, phase);
   await log(context.id, `${phase.testName} ${phase.phase} ${phase.state} ` +
@@ -114,6 +117,7 @@ export async function diagnosePhase(
 export async function fixPhase(
   context: HuntPhaseContext, flake: HuntFlake, attempt: number,
 ): Promise<void> {
+  await stopRecordedWorker(workerRecordPath(context.id));
   if (terminal(context, flake, 'fix', attempt)) return;
   const diagnosisPhase = context.ledger.phase(context.id, flake.name, 'diagnose', 1);
   if (!diagnosisPhase || diagnosisPhase.state !== 'completed') return;
@@ -235,7 +239,9 @@ export async function provePhase(
     await context.beforePhase?.('prove', flake, attempt);
     const tree = worktree(context, flake, inspection.commitId);
     resetWorktree({ ...tree, commitId: inspection.commitId });
-    const originalFlakes = new Set(context.ledger.savedFlakes(context.id).map((item) => item.name));
+    const originalFlakes = new Set(
+      context.ledger.savedFlakes(context.id).map((item) => item.name),
+    );
     const result = await proveFix({
       id: context.id, attempt, testName: flake.name,
       testFile: [targetRelativePath(context.target, tree.repository), testFile(flake.name)]

@@ -1,4 +1,6 @@
 import { accessSync, constants } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { workerRecordPath } from './worker-process.js';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -67,8 +69,11 @@ export async function runFixer(options: {
     '--max-model-requests', '40', '--access', 'workspace',
     '--shell-sandbox', 'required', '--prompt-permission-mode', 'fail-on-ask',
   ];
+  const wrapper = fileURLToPath(new URL('./worker-wrapper.js', import.meta.url));
   const profile = createShellSubagentProfile({
-    id: 'coinflip-fixer', name: 'Coinflip Fixer', runtime: 'shell', command, args,
+    id: 'coinflip-fixer', name: 'Coinflip Fixer', runtime: 'shell',
+    command: process.execPath,
+    args: [wrapper, workerRecordPath(options.runId), command, ...args],
     cwd: options.worktree, env: minimalEnvironment(), timeoutMs: options.timeoutSeconds * 1000,
   });
   const sessionStorePath = resolve(options.sessionStorePath ?? join(
@@ -93,7 +98,8 @@ export async function runFixer(options: {
     if (code === 75) {
       return { status: 'connection_lost', output, changed: false, sessionId: session.id };
     }
-    if (code === 143 || finished.status === 'timed_out' || finished.status === 'cancelled') {
+    if (code === 137 || code === 143 || finished.result?.timedOut === true ||
+        finished.status === 'timed_out' || finished.status === 'cancelled') {
       return { status: 'timed_out', output, changed: false, sessionId: session.id };
     }
     if (code !== 0 || finished.status !== 'succeeded') {

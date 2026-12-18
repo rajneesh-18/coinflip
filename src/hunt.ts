@@ -1,4 +1,5 @@
 import { resolve } from 'node:path';
+import { existsSync } from 'node:fs';
 import { defineWorkflow, toolStep } from '@future-agi/omega-core';
 import type { ToolDefinition } from '@future-agi/omega-core';
 import type { Executor } from './executor.js';
@@ -6,10 +7,12 @@ import type { Ledger } from './ledger.js';
 import { runCheckpointedWorkflow } from './workflow-runner.js';
 import { runBatches } from './runner.js';
 import { log } from './log.js';
+import { stopRecordedWorker, workerRecordPath } from './worker-process.js';
 import {
   diagnosePhase, fixPhase, inspectPhase, markExhausted,
   provePhase, type HuntFlake, type HuntPhaseContext,
 } from './phases.js';
+import { createWorktree, worktreeHead } from './worktrees.js';
 import type { DiagnoseCall } from './detective.js';
 import type { ModelReview } from './skeptic.js';
 
@@ -82,6 +85,28 @@ function huntWorkflow(maxFlakes: number, tool: ToolDefinition) {
 }
 
 export async function runHunt(options: HuntOptions): Promise<void> {
+  if (options.resume) {
+    const recordPath = workerRecordPath(options.id);
+    const hasWorkerRecord = existsSync(recordPath);
+    await stopRecordedWorker(recordPath);
+    if (hasWorkerRecord) {
+      const base = options.ledger.getRun(options.id)?.commitId;
+      if (!base) throw new Error(`Run ${options.id} has no recorded commit`);
+      for (const flake of options.ledger.savedFlakes(options.id)) {
+        const inspection = options.ledger.phase(options.id, flake.name, 'inspect', 1);
+        const tree = createWorktree({
+          target: options.target, runId: options.id, testName: flake.name,
+          commitId: inspection?.commitId ?? base, preserveExisting: true,
+        });
+        const head = worktreeHead(tree);
+        const resetCommit = inspection?.commitId ?? (head !== base ? head : base);
+        createWorktree({
+          target: options.target, runId: options.id, testName: flake.name,
+          commitId: resetCommit,
+        });
+      }
+    }
+  }
   if (!options.resume) {
     await runBatches({
       id: options.id, target: options.target, batches: options.batches,

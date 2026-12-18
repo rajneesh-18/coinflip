@@ -23,8 +23,13 @@ with networking disabled. The target must use Node's JUnit test reporter.
 [--max-flakes 3] [--prove-runs 300] [--image X]` first detects flakes, then diagnoses,
 repairs, inspects, and proves up to the configured number of flaky tests. Repair work happens in
 Git worktrees; the target checkout is not edited. Briefs and worker session data are kept under
-`.coinflip/work/<run-id>/`, outside those worktrees. A successful proof is committed on the repair
-branch before proof and is reset if proof fails. Set `GEMINI_API_KEY` in the environment to enable
+`.coinflip/work/<run-id>/`, outside those worktrees. The Fixer worker PID and process
+start time are
+written atomically to `worker.json`; the record is removed when the worker exits. Omega's session
+record identifies the supervisor, not the spawned worker, so Coinflip starts Tirion through a small
+wrapper that records the actual worker process. A successful proof is committed on the
+repair branch
+before proof and is reset if proof fails. Set `GEMINI_API_KEY` in the environment to enable
 the Detective and model review. If no model is available, diagnosis uses an evidence-only brief and
 the review records that it was skipped. Tirion runs with a clean inherited environment and manages
 its own sandbox; Coinflip does not wrap its shell in an outer confinement. `status` includes phase
@@ -43,7 +48,16 @@ resume, Coinflip resumes from that checkpoint and refuses to run if the target's
 dirty state differs from the state recorded at run creation. A batch tool checks the ledger before
 running, so if a crash happens after a ledger commit but before its checkpoint, that batch is
 skipped rather than recorded twice. If there is no checkpoint yet, the workflow starts at the
-beginning and the ledger safely skips completed batches.
+beginning and the ledger safely skips completed batches. On hunt resume, Coinflip checks a recorded
+Fixer worker's PID and start time before signaling it. It terminates the group, waits up to five
+seconds, then kills if needed. A worktree is reset when recovering a recorded worker. A reused
+PID is never signaled. Phase and proof-batch ledger records prevent completed crew phases and proof
+batches from running twice after a crash.
+
+Crash-recovery tests SIGKILL child hunts during diagnose, fix, inspect, and prove, then resume each
+in a fresh process. They check independent phase/proof records, worker cleanup, worktree and branch
+counts, and the accepted commit. Fixer tests use a fake Tirion executable; no live model or Tirion
+process is needed.
 
 Infrastructure errors (including spawn failures, timeouts, Docker infrastructure exit codes and
 invalid JUnit output) are excluded from flaky-test totals. If every iteration in a batch fails for
@@ -61,5 +75,6 @@ controls are `COINFLIP_FAKE=1`, `COINFLIP_EXECUTIONS=<path>` for an independent 
 ## Not built yet
 
 There is no distributed worker/coordinator, hosted service, SonarQube integration, or
-pull-request automation. Docker behavior depends on the local Docker installation; this project does
-not manage Docker images or containers outside its own run labels.
+pull-request automation. The worker record and recovery flow protect the local Fixer process but do
+not provide cross-host worker management. Docker behavior depends on the local Docker installation;
+this project does not manage Docker images or containers outside its own run labels.
