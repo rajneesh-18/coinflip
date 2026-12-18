@@ -8,6 +8,8 @@ import { setImmediate } from 'node:timers/promises';
 
 const mode = process.argv[2];
 
+export const cpuState = new Float64Array(1);
+
 if (mode === '--load-disk') {
   const path = join('/tmp', `coinflip-load-${process.pid}`);
   const descriptor = openSync(path, 'w');
@@ -33,7 +35,9 @@ if (mode === '--load-disk') {
     try { unlinkSync(path); } catch { /* The container may already be stopping. */ }
   }
 } else if (mode === '--load-cpu') {
-  while (true) Math.sqrt(Math.random());
+  while (true) {
+    cpuState[0] = (cpuState[0] + Math.sqrt(Math.random())) % 1e9;
+  }
 } else {
   const profile = mode;
   const testArgs = process.argv.slice(3);
