@@ -3,7 +3,8 @@ import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { Ledger } from './ledger.js';
 import { DockerExecutor, FakeExecutor } from './executor.js';
-import { runBatches, log } from './runner.js';
+import { runBatches } from './runner.js';
+import { log } from './log.js';
 
 function argument(args: string[], key: string, fallback = ''): string {
   const index = args.indexOf(key);
@@ -55,6 +56,7 @@ async function main(): Promise<void> {
         run: ledger.getRun(id),
         progress: ledger.progress(id),
         flaky: ledger.flaky(id),
+        infrastructureFailures: ledger.progress(id).infrastructure,
       };
       console.log(JSON.stringify(status, null, 2));
     } else {

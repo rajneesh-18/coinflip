@@ -21,13 +21,17 @@ with networking disabled. The target must use Node's JUnit test reporter.
 
 Each batch is committed transactionally to the ledger. Omega executes one batch per workflow
 step and saves its complete checkpoint atomically (write, fsync, rename) after each superstep. On
-resume, Coinflip resumes from that checkpoint. A batch tool checks the ledger before running, so
-if a crash happens after a ledger commit but before its checkpoint, that batch is skipped rather
-than recorded twice. If there is no checkpoint yet, the workflow starts at the beginning and the
-ledger safely skips completed batches.
+resume, Coinflip resumes from that checkpoint and refuses to run if the target's current commit or
+dirty state differs from the state recorded at run creation. A batch tool checks the ledger before
+running, so if a crash happens after a ledger commit but before its checkpoint, that batch is
+skipped rather than recorded twice. If there is no checkpoint yet, the workflow starts at the
+beginning and the ledger safely skips completed batches.
 
 Infrastructure errors (including spawn failures, timeouts, Docker infrastructure exit codes and
-invalid JUnit output) are stored with their reason and excluded from flaky-test totals.
+invalid JUnit output) are excluded from flaky-test totals. If every iteration in a batch fails for
+infrastructure reasons, the batch is not committed; Coinflip logs the failure and retries with
+exponential backoff up to five attempts. The run then exits with a resumable error. Partially
+successful batches are committed, and `status` reports their infrastructure failure count.
 
 ## Development
 

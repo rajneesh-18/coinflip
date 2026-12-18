@@ -4,10 +4,11 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import { dockerArgs } from './docker-executor.js';
 import { isInfrastructureExit, parseJUnit } from './junit.js';
 import { Ledger } from './ledger.js';
-import { loadCheckpoint, saveCheckpoint } from './runner.js';
+import { executeBatch, loadCheckpoint, saveCheckpoint } from './runner.js';
 
 
 const cliPath = resolve('dist/cli.js');
@@ -56,14 +57,13 @@ test('checkpoint save and load persist the full checkpoint', async () => {
   }
 });
 
-function spawnCli(cwd: string, env: NodeJS.ProcessEnv) {
-  return spawn(process.execPath, [cliPath, ...argumentsForCli], {
+function spawnCli(cwd: string, env: NodeJS.ProcessEnv, args: string[]) {
+  return spawn(process.execPath, [cliPath, ...args], {
     cwd,
     env,
-    stdio: 'ignore',
+    stdio: ['ignore', 'ignore', 'pipe'],
   });
 }
-let argumentsForCli: string[] = [];
 
 async function waitForLines(path: string, count: number): Promise<void> {
   for (let attempt = 0; attempt < 500; attempt += 1) {
@@ -76,7 +76,7 @@ async function waitForLines(path: string, count: number): Promise<void> {
   throw new Error(`execution record did not reach ${count} lines`);
 }
 
-async function crashAndResume(options: { afterLedgerCommit: boolean }): Promise<void> {
+async function crashAndResume(options: { afterLedgerCommit: boolean; checkpointOnly?: boolean }): Promise<void> {
   const directory = await mkdtemp(join(tmpdir(), 'coinflip-crash-'));
   const record = join(directory, 'executions.txt');
   const target = join(directory, 'target');
@@ -86,12 +86,13 @@ async function crashAndResume(options: { afterLedgerCommit: boolean }): Promise<
     ...process.env, COINFLIP_FAKE: '1', COINFLIP_EXECUTIONS: record,
     COINFLIP_FAKE_DELAY: '100',
   };
-  const runId = options.afterLedgerCommit ? 'crash-after-commit' : 'crash-mid-batch';
-  argumentsForCli = [
+  const runId = options.afterLedgerCommit ? 'crash-after-commit' :
+    options.checkpointOnly ? 'checkpoint-without-ledger' : 'crash-mid-batch';
+  const runArgs = [
     'run', '--target', target, '--batches', '3', '--batch-size', '3', '--run-id', runId,
   ];
   if (options.afterLedgerCommit) environment.COINFLIP_TEST_CRASH_AFTER_LEDGER = '0';
-  const child = spawnCli(directory, environment);
+  const child = spawnCli(directory, environment, runArgs);
   try {
     await waitForLines(record, options.afterLedgerCommit ? 3 : 4);
     if (options.afterLedgerCommit) {
@@ -99,9 +100,17 @@ async function crashAndResume(options: { afterLedgerCommit: boolean }): Promise<
     }
     child.kill('SIGKILL');
     await new Promise<void>((resolveExit) => child.once('close', () => resolveExit()));
+    if (options.checkpointOnly) {
+      const database = new DatabaseSync(join(directory, '.coinflip', 'ledger.sqlite'));
+      try {
+        database.prepare('DELETE FROM results WHERE run_id=? AND batch_index=0').run(runId);
+        database.prepare('DELETE FROM batches WHERE run_id=? AND batch_index=0').run(runId);
+      } finally {
+        database.close();
+      }
+    }
     delete environment.COINFLIP_TEST_CRASH_AFTER_LEDGER;
-    argumentsForCli = ['resume', '--run-id', runId];
-    const resumed = spawnCli(directory, environment);
+    const resumed = spawnCli(directory, environment, ['resume', '--run-id', runId]);
     const code = await new Promise<number | null>((resolveExit) => {
       resumed.once('close', resolveExit);
     });
@@ -127,10 +136,10 @@ async function crashAndResume(options: { afterLedgerCommit: boolean }): Promise<
     const ledger = new Ledger(join(directory, '.coinflip', 'ledger.sqlite'));
     try {
       const progress = ledger.progress(runId);
-      assert.equal(progress.batches, 3);
-      assert.equal(progress.results, 9);
+      assert.equal(progress.batches, options.checkpointOnly ? 2 : 3);
+      assert.equal(progress.results, options.checkpointOnly ? 6 : 9);
       for (let batch = 0; batch < 3; batch += 1) {
-        assert.equal(ledger.hasBatch(runId, batch), true);
+        assert.equal(ledger.hasBatch(runId, batch), options.checkpointOnly ? batch !== 0 : true);
       }
     } finally {
       ledger.close();
@@ -147,6 +156,10 @@ test('SIGKILL mid batch recovers with exactly-once committed batches', async () 
 
 test('SIGKILL after ledger commit before checkpoint recovers without rerunning', async () => {
   await crashAndResume({ afterLedgerCommit: true });
+});
+
+test('resume follows saved checkpoint even when completed batch is absent from ledger', async () => {
+  await crashAndResume({ afterLedgerCommit: false, checkpointOnly: true });
 });
 
 test('CLI rejects invalid run ids with a one-line failure', async () => {
@@ -171,9 +184,91 @@ test('CLI rejects invalid run ids with a one-line failure', async () => {
   }
 });
 
-test('infrastructure failures do not appear as flakes and preserve their reason', () => {
-  const directory = resolve('.coinflip-test-ledger.sqlite');
-  const ledger = new Ledger(directory);
+test('all-infrastructure batch retries five times without recording it', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'coinflip-retry-'));
+  const ledger = new Ledger(join(directory, 'ledger.sqlite'));
+  ledger.createRun('retry', directory, 'unknown', false, 1, 2);
+  const calls: number[] = [];
+  const delays: number[] = [];
+  const logs: string[] = [];
+  const executor = {
+    execute: async (_target: string, _runId: string, _batch: number, iteration: number) => {
+      calls.push(iteration);
+      throw new Error('docker unavailable');
+    },
+  };
+  try {
+    await assert.rejects(executeBatch({
+      id: 'retry', batch: 0, target: directory, batchSize: 2, ledger, executor,
+      delay: async (milliseconds) => { delays.push(milliseconds); },
+      writeLog: async (_id, message) => { logs.push(message); },
+    }), /after 5 tries; run can be resumed/);
+    assert.equal(calls.length, 10);
+    assert.deepEqual(delays, [1000, 2000, 4000, 8000]);
+    assert.equal(ledger.progress('retry').batches, 0);
+    assert.ok(logs.some((message) => message.includes('failed entirely')));
+  } finally {
+    ledger.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('partially infrastructure-failed batch is recorded', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'coinflip-partial-'));
+  const ledger = new Ledger(join(directory, 'ledger.sqlite'));
+  ledger.createRun('partial', directory, 'unknown', false, 1, 2);
+  let calls = 0;
+  try {
+    await executeBatch({
+      id: 'partial', batch: 0, target: directory, batchSize: 2, ledger,
+      executor: { execute: async () => {
+        calls += 1;
+        if (calls === 1) throw new Error('docker unavailable');
+        return [{ name: 'ok', outcome: 'passed' }];
+      } },
+      delay: async () => { throw new Error('unexpected retry'); },
+      writeLog: async () => undefined,
+    });
+    assert.equal(ledger.progress('partial').batches, 1);
+    assert.equal(ledger.progress('partial').infrastructure, 1);
+  } finally {
+    ledger.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('resume refuses a changed recorded target revision before executing', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'coinflip-revision-'));
+  const record = join(directory, 'executions.txt');
+  const env = {
+    ...process.env, COINFLIP_FAKE: '1', COINFLIP_EXECUTIONS: record, NODE_NO_WARNINGS: '1',
+  };
+  const runId = 'revision-check';
+  try {
+    const run = spawnCli(directory, env, [
+      'run', '--target', resolve('.'), '--batches', '1', '--batch-size', '1', '--run-id', runId,
+    ]);
+    assert.equal(await new Promise<number | null>((resolveExit) => run.once('close', resolveExit)), 0);
+    const database = new DatabaseSync(join(directory, '.coinflip', 'ledger.sqlite'));
+    try {
+      database.prepare('UPDATE runs SET commit_id=? WHERE id=?').run('not-the-recorded-commit', runId);
+    } finally {
+      database.close();
+    }
+    const resumed = spawnCli(directory, env, ['resume', '--run-id', runId]);
+    let stderr = '';
+    resumed.stderr?.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
+    assert.equal(await new Promise<number | null>((resolveExit) => resumed.once('close', resolveExit)), 1);
+    assert.match(stderr, /^Target commit or dirty state changed since run; refusing to resume\n?$/);
+    assert.equal((await readFile(record, 'utf8')).trim().split('\n').length, 1);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('infrastructure failures do not appear as flakes and preserve their reason', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'coinflip-infra-'));
+  const ledger = new Ledger(join(directory, 'ledger.sqlite'));
   try {
     ledger.createRun('infra-test', process.cwd(), 'unknown', false, 1, 2);
     ledger.recordBatch('infra-test', 0, [
@@ -183,6 +278,6 @@ test('infrastructure failures do not appear as flakes and preserve their reason'
     assert.deepEqual(ledger.flaky('infra-test'), []);
   } finally {
     ledger.close();
-    void rm(directory, { force: true });
+    await rm(directory, { recursive: true, force: true });
   }
 });

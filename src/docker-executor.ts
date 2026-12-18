@@ -1,14 +1,23 @@
 import { spawn } from 'node:child_process';
+import { readdir } from 'node:fs/promises';
+import { join, relative, sep } from 'node:path';
+import { requireDocker } from './program-path.js';
 import type { Executor } from './executor.js';
 import type { TestResult } from './ledger.js';
 import { isInfrastructureExit, parseJUnit } from './junit.js';
 
-export function dockerArgs(target: string, name: string, runId: string, image = 'node:22-alpine') {
+export function dockerArgs(
+  target: string,
+  name: string,
+  runId: string,
+  image = 'node:22-alpine',
+  testFile?: string,
+) {
   return [
     'run', '--rm', '--name', name, '--label', `coinflip.run=${runId}`,
     '--memory', '1g', '--cpus', '1', '--network', 'none',
     '-v', `${target}:/work:ro`, '-w', '/work', image, 'node', '--test',
-    '--test-reporter=junit',
+    '--test-reporter=junit', ...(testFile ? [testFile] : []),
   ];
 }
 
@@ -16,9 +25,27 @@ function tail(value: string, length = 600): string {
   return value.slice(-length).trim();
 }
 
+async function discoverTestFiles(target: string): Promise<string[]> {
+  const files: string[] = [];
+  async function visit(directory: string): Promise<void> {
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      if (entry.name === 'node_modules' || entry.name.startsWith('.')) continue;
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) await visit(path);
+      else if (/^(?:.*\.(?:test|spec)|.*[-_]test)\.(?:js|cjs|mjs|ts|cts|mts)$/.test(entry.name) ||
+        /^test\.(?:js|cjs|mjs|ts|cts|mts)$/.test(entry.name) ||
+        path.split(sep).includes('test') && /\.(?:js|cjs|mjs|ts|cts|mts)$/.test(entry.name)) {
+        files.push(relative(target, path).split(sep).join('/'));
+      }
+    }
+  }
+  await visit(target);
+  return files.sort();
+}
+
 function dockerRemove(name: string): Promise<void> {
   return new Promise((resolve, reject) => {
-    const child = spawn('docker', ['rm', '-f', name], { stdio: 'ignore' });
+    const child = spawn(requireDocker(), ['rm', '-f', name], { stdio: 'ignore' });
     child.once('error', reject);
     child.once('close', (code) => {
       if (code === 0) resolve();
@@ -36,7 +63,24 @@ export class DockerExecutor implements Executor {
     batch: number,
     iteration: number,
   ): Promise<TestResult[]> {
-    const name = `coinflip-${runId}-${batch}-${iteration}`;
+    const files = await discoverTestFiles(target);
+    if (files.length === 0) throw new Error('infrastructure:no Node test files found');
+    const results: TestResult[] = [];
+    for (const [fileIndex, file] of files.entries()) {
+      results.push(...await this.executeFile(target, runId, batch, iteration, file, fileIndex));
+    }
+    return results;
+  }
+
+  private async executeFile(
+    target: string,
+    runId: string,
+    batch: number,
+    iteration: number,
+    file: string,
+    fileIndex: number,
+  ): Promise<TestResult[]> {
+    const name = `coinflip-${runId}-${batch}-${iteration}-${fileIndex}`;
     let output = '';
     let stderr = '';
     let timedOut = false;
@@ -45,7 +89,7 @@ export class DockerExecutor implements Executor {
       code: number | null;
       signal: NodeJS.Signals | null;
     }>((resolve) => {
-      const child = spawn('docker', dockerArgs(target, name, runId, this.image), {
+      const child = spawn(requireDocker(), dockerArgs(target, name, runId, this.image, `/work/${file}`), {
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       child.stdout?.on('data', (chunk: Buffer) => {
@@ -76,7 +120,7 @@ export class DockerExecutor implements Executor {
       );
     }
     try {
-      const results = parseJUnit(output);
+      const results = parseJUnit(output, file);
       if (isInfrastructureExit(exit.code, exit.signal)) {
         throw new Error(`docker exit ${exit.code ?? exit.signal}`);
       }
@@ -89,7 +133,7 @@ export class DockerExecutor implements Executor {
 
   async cleanup(runId: string): Promise<void> {
     const ids = await new Promise<string>((resolve, reject) => {
-      const child = spawn('docker', ['ps', '-aq', '--filter', `label=coinflip.run=${runId}`], {
+      const child = spawn(requireDocker(), ['ps', '-aq', '--filter', `label=coinflip.run=${runId}`], {
         stdio: ['ignore', 'pipe', 'ignore'],
       });
       let output = '';

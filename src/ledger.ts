@@ -96,11 +96,12 @@ export class Ledger {
     `).all(id) as { name: string; failed: number; total: number }[];
   }
 
-  progress(id: string): { batches: number; results: number } {
+  progress(id: string): { batches: number; results: number; infrastructure: number } {
     return this.db.prepare(`
       SELECT (SELECT COUNT(*) FROM batches WHERE run_id=?) AS batches,
-      (SELECT COUNT(*) FROM results WHERE run_id=?) AS results
-    `).get(id, id) as { batches: number; results: number };
+      (SELECT COUNT(*) FROM results WHERE run_id=?) AS results,
+      (SELECT COUNT(*) FROM results WHERE run_id=? AND outcome='infrastructure') AS infrastructure
+    `).get(id, id, id) as { batches: number; results: number; infrastructure: number };
   }
 
   close(): void { this.db.close(); }
