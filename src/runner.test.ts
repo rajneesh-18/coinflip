@@ -1,12 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
-import { dockerArgs } from './docker-executor.js';
-import { isInfrastructureExit, parseJUnit } from './junit.js';
+import { dockerArgs, isInfrastructureExit } from './docker-executor.js';
 import { Ledger } from './ledger.js';
 import { executeBatch, loadCheckpoint, saveCheckpoint } from './runner.js';
 
@@ -19,10 +18,79 @@ test('docker arguments pass the full run id, readonly mount and image', () => {
     'coinflip-run-with-dashes-0-0',
     'run-with-dashes',
     'node:test',
+    [],
+    ['--import=./test-helpers/isolate-env.js'],
   );
   assert.equal(args[args.indexOf('--label') + 1], 'coinflip.run=run-with-dashes');
   assert.equal(args[args.indexOf('-v') + 1], '/workspace:/work:ro');
   assert.ok(args.includes('node:test'));
+  assert.ok(args.includes('--init'));
+  assert.ok(args.includes('--tmpfs'));
+  assert.ok(args.includes('/tmp'));
+  assert.ok(args.includes('TZ=UTC'));
+  assert.equal(args[args.indexOf('--cpus') + 1], '1');
+  assert.ok(args.some((arg) => arg.endsWith(':/coinflip/reporter.mjs:ro')));
+  const nodeIndex = args.indexOf('node');
+  assert.deepEqual(args.slice(nodeIndex + 2), [
+    'normal', '--test',
+    '--test-reporter=/coinflip/reporter.mjs',
+    '--test-reporter-destination=stdout',
+    '--import=./test-helpers/isolate-env.js',
+  ]);
+  assert.deepEqual(dockerArgs(
+    '/workspace', 'n', 'r', 'node:test', ['a.test.js', 'b.test.js'], [], 2.5,
+  ).slice(-2), ['a.test.js', 'b.test.js']);
+  const customCpuArgs = dockerArgs('/workspace', 'n', 'r', 'node:test', [], [], 2.5);
+  assert.equal(customCpuArgs[customCpuArgs.indexOf('--cpus') + 1], '2.5');
+});
+
+test('docker profiles set CPU, tmpfs, loader and seeded test order', () => {
+  const profiles = ['normal', 'low-cpu', 'disk-tmp', 'slow-disk', 'busy', 'order'] as const;
+  for (const profile of profiles) {
+    const args = dockerArgs('/work', 'n', 'r', 'node:test', ['a.test.js', 'b.test.js'],
+      [], 3, profile, 43);
+    assert.ok(args.includes(profile));
+    assert.equal(args.includes('--tmpfs'), !['disk-tmp', 'slow-disk'].includes(profile));
+    const cpus = args[args.indexOf('--cpus') + 1];
+    assert.equal(cpus, profile === 'low-cpu' ? '0.25' : '3');
+    assert.ok(args.some((arg) => arg.endsWith(':/coinflip/condition-load.js:ro')));
+    const files = args.slice(-2);
+    if (profile === 'order') assert.notDeepEqual(files, ['a.test.js', 'b.test.js']);
+    else assert.deepEqual(files, ['a.test.js', 'b.test.js']);
+  }
+});
+
+test('order profile discovers and deterministically shuffles test files', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'coinflip-order-'));
+  const { writeFile } = await import('node:fs/promises');
+  try {
+    await writeFile(join(directory, 'one.test.js'), '');
+    await writeFile(join(directory, 'two.test.js'), '');
+    await writeFile(join(directory, 'three.test.js'), '');
+    const first = dockerArgs(directory, 'n', 'r', 'node:test', [], [], 1, 'order', 43);
+    const second = dockerArgs(directory, 'n', 'r', 'node:test', [], [], 1, 'order', 43);
+    assert.deepEqual(first.slice(-3), second.slice(-3));
+    assert.notDeepEqual(first.slice(-3), ['one.test.js', 'three.test.js', 'two.test.js']);
+    assert.deepEqual(new Set(first.slice(-3)), new Set([
+      'one.test.js', 'two.test.js', 'three.test.js',
+    ]));
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('load wrapper keeps test exit status and stops the slow-disk worker', async () => {
+  const script = resolve('dist/condition-load.js');
+  const before = (await readdir(tmpdir())).filter((name) => name.startsWith('coinflip-load-'));
+  const child = spawn(process.execPath, [script, 'slow-disk', '-e',
+    "console.log('forwarded'); process.exit(7)"], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let stdout = '';
+  child.stdout?.on('data', (chunk: Buffer) => { stdout += chunk.toString(); });
+  const code = await new Promise<number | null>((done) => child.once('close', done));
+  const after = (await readdir(tmpdir())).filter((name) => name.startsWith('coinflip-load-'));
+  assert.equal(code, 7);
+  assert.equal(stdout, 'forwarded\n');
+  assert.deepEqual(after, before);
 });
 
 test('docker exit classification distinguishes test failures from infrastructure', () => {
@@ -32,13 +100,6 @@ test('docker exit classification distinguishes test failures from infrastructure
     assert.equal(isInfrastructureExit(code, null), true);
   }
   assert.equal(isInfrastructureExit(null, 'SIGKILL'), true);
-});
-
-test('JUnit requires parseable cases and returns actual test outcomes', () => {
-  const xml = '<testsuite><testcase name="ok"/><testcase name="bad">' +
-    '<failure/></testcase></testsuite>';
-  assert.deepEqual(parseJUnit(xml).map(({ outcome }) => outcome), ['passed', 'failed']);
-  assert.throws(() => parseJUnit('<testsuite></testsuite>'));
 });
 
 test('checkpoint save and load persist the full checkpoint', async () => {
@@ -76,7 +137,10 @@ async function waitForLines(path: string, count: number): Promise<void> {
   throw new Error(`execution record did not reach ${count} lines`);
 }
 
-async function crashAndResume(options: { afterLedgerCommit: boolean; checkpointOnly?: boolean }): Promise<void> {
+async function crashAndResume(options: {
+  afterLedgerCommit: boolean;
+  checkpointOnly?: boolean;
+}): Promise<void> {
   const directory = await mkdtemp(join(tmpdir(), 'coinflip-crash-'));
   const record = join(directory, 'executions.txt');
   const target = join(directory, 'target');
@@ -96,7 +160,7 @@ async function crashAndResume(options: { afterLedgerCommit: boolean; checkpointO
   try {
     await waitForLines(record, options.afterLedgerCommit ? 3 : 4);
     if (options.afterLedgerCommit) {
-      await waitForLines(join(directory, 'runs', `${runId}.log`), 3);
+      await waitForLines(join(directory, 'runs', `${runId}.log`), 4);
     }
     child.kill('SIGKILL');
     await new Promise<void>((resolveExit) => child.once('close', () => resolveExit()));
@@ -158,8 +222,72 @@ test('SIGKILL after ledger commit before checkpoint recovers without rerunning',
   await crashAndResume({ afterLedgerCommit: true });
 });
 
-test('resume follows saved checkpoint even when completed batch is absent from ledger', async () => {
+test(
+  'resume follows saved checkpoint even when completed batch is absent from ledger',
+  async () => {
   await crashAndResume({ afterLedgerCommit: false, checkpointOnly: true });
+});
+
+test('CLI saves image and repeatable node/test-file options for resume', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'coinflip-run-config-'));
+  const target = join(directory, 'target');
+  const { mkdir, writeFile } = await import('node:fs/promises');
+  await mkdir(target);
+  await writeFile(join(target, 'a.test.js'), 'test("one", () => {});');
+  await writeFile(join(target, 'b.test.js'), 'test("two", () => {});');
+  const env = { ...process.env, COINFLIP_FAKE: '1', NODE_NO_WARNINGS: '1' };
+  const runId = 'saved-config';
+  try {
+    const args = [
+      'run', '--target', target, '--batches', '1', '--batch-size', '1',
+      '--run-id', runId, '--image', 'node:test-image', '--node-arg', '--import=./helper.js',
+      '--node-arg', '--conditions=development', '--conditions=normal,order',
+      '--test-file', 'a.test.js',
+      '--test-file', 'b.test.js', '--iteration-timeout', '47.5', '--cpus', '2.25',
+    ];
+    const started = spawnCli(directory, env, args);
+    assert.equal(await new Promise<number | null>((done) => started.once('close', done)), 0);
+    const runLog = await readFile(join(directory, 'runs', `${runId}.log`), 'utf8');
+    assert.match(runLog, /iteration-timeout=47.5s cpus=2.25/);
+    const ledger = new Ledger(join(directory, '.coinflip', 'ledger.sqlite'));
+    try {
+      assert.ok((ledger.getRun(runId)?.startedAt ?? 0) > 0);
+      assert.deepEqual(ledger.getRun(runId), {
+        id: runId, target, commitId: 'unknown', dirty: false, batches: 1, batchSize: 1,
+        kind: 'run', maxFlakes: 3, proveRuns: 300, image: 'node:test-image',
+        nodeArgs: ['--import=./helper.js', '--conditions=development'],
+        testFiles: ['a.test.js', 'b.test.js'], iterationTimeout: 47.5, cpus: 2.25,
+        publish: '', sonarProject: '', conditions: ['normal', 'order'],
+        workerModels: [],
+        startedAt: ledger.getRun(runId)?.startedAt,
+        activeMs: 0,
+      });
+    } finally {
+      ledger.close();
+    }
+    const resumed = spawnCli(directory, env, ['resume', '--run-id', runId]);
+    assert.equal(await new Promise<number | null>((done) => resumed.once('close', done)), 0);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('CLI rejects test-file paths outside the target', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'coinflip-test-file-path-'));
+  const target = join(directory, 'target');
+  const { mkdir } = await import('node:fs/promises');
+  await mkdir(target);
+  try {
+    const child = spawnCli(directory, { ...process.env, COINFLIP_FAKE: '1' }, [
+      'hunt', '--target', target, '--run-id', 'bad-file', '--test-file', '../outside.test.js',
+    ]);
+    let stderr = '';
+    child.stderr?.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
+    assert.equal(await new Promise<number | null>((done) => child.once('close', done)), 1);
+    assert.match(stderr, /--test-file must be a relative path inside the target/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test('CLI rejects invalid run ids with a one-line failure', async () => {
@@ -179,6 +307,59 @@ test('CLI rejects invalid run ids with a one-line failure', async () => {
     assert.equal(code, 1);
     assert.match(stderr, /--run-id must match/);
     assert.doesNotMatch(stderr, /\nError:/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('CLI accepts equals options and reports unknown options as one line', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'coinflip-strict-cli-'));
+  const target = join(directory, 'target');
+  const { mkdir } = await import('node:fs/promises');
+  await mkdir(target);
+  try {
+    const accepted = spawnCli(directory, { ...process.env, COINFLIP_FAKE: '1' }, [
+      'run', `--target=${target}`, '--run-id=equals-options', '--batches=1',
+      '--batch-size=1', '--conditions=normal,order',
+    ]);
+    assert.equal(await new Promise<number | null>((done) => accepted.once('close', done)), 0);
+    const rejected = spawnCli(directory, { ...process.env, COINFLIP_FAKE: '1' }, [
+      'status', '--run-id=unknown-option', '--unexpected=value',
+    ]);
+    let stderr = '';
+    rejected.stderr?.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
+    assert.equal(await new Promise<number | null>((done) => rejected.once('close', done)), 1);
+    assert.equal(stderr.trim().split('\\n').length, 1);
+    assert.match(stderr, /unknown option/i);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('CLI run rejects hunt-only options and duplicate non-repeatable options', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'coinflip-cli-reject-'));
+  const target = join(directory, 'target');
+  const { mkdir } = await import('node:fs/promises');
+  await mkdir(target);
+  try {
+    for (const badArg of ['--worker-model=a/b', '--publish=a/b', '--sonar-project=proj', '--max-flakes=2', '--prove-runs=10', '--min-hours=1']) {
+      const rejected = spawnCli(directory, { ...process.env, COINFLIP_FAKE: '1' }, [
+        'run', '--target', target, '--run-id=rej', badArg,
+      ]);
+      let stderr = '';
+      rejected.stderr?.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
+      assert.equal(await new Promise<number | null>((done) => rejected.once('close', done)), 1);
+      assert.equal(stderr.trim().split('\\n').length, 1);
+      assert.match(stderr, /run does not accept hunt options/);
+    }
+
+    const dup = spawnCli(directory, { ...process.env, COINFLIP_FAKE: '1' }, [
+      'run', '--target', target, '--target', target, '--run-id=dup',
+    ]);
+    let dupStderr = '';
+    dup.stderr?.on('data', (chunk: Buffer) => { dupStderr += chunk.toString(); });
+    assert.equal(await new Promise<number | null>((done) => dup.once('close', done)), 1);
+    assert.equal(dupStderr.trim().split('\\n').length, 1);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -248,18 +429,24 @@ test('resume refuses a changed recorded target revision before executing', async
     const run = spawnCli(directory, env, [
       'run', '--target', resolve('.'), '--batches', '1', '--batch-size', '1', '--run-id', runId,
     ]);
-    assert.equal(await new Promise<number | null>((resolveExit) => run.once('close', resolveExit)), 0);
+    const runCode = await new Promise<number | null>((resolveExit) =>
+      run.once('close', resolveExit));
+    assert.equal(runCode, 0);
     const database = new DatabaseSync(join(directory, '.coinflip', 'ledger.sqlite'));
     try {
-      database.prepare('UPDATE runs SET commit_id=? WHERE id=?').run('not-the-recorded-commit', runId);
+      database.prepare('UPDATE runs SET commit_id=? WHERE id=?')
+        .run('not-the-recorded-commit', runId);
     } finally {
       database.close();
     }
     const resumed = spawnCli(directory, env, ['resume', '--run-id', runId]);
     let stderr = '';
     resumed.stderr?.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
-    assert.equal(await new Promise<number | null>((resolveExit) => resumed.once('close', resolveExit)), 1);
-    assert.match(stderr, /^Target commit or dirty state changed since run; refusing to resume\n?$/);
+    const resumeCode = await new Promise<number | null>((resolveExit) =>
+      resumed.once('close', resolveExit));
+    assert.equal(resumeCode, 1);
+    const mismatch = /^Target commit or dirty state changed since run; refusing to resume\n?$/;
+    assert.match(stderr, mismatch);
     assert.equal((await readFile(record, 'utf8')).trim().split('\n').length, 1);
   } finally {
     await rm(directory, { recursive: true, force: true });

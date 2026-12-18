@@ -2,18 +2,20 @@ import { execFileSync } from 'node:child_process';
 import { open, rename, mkdir, readFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import {
-  AgentWorkflowRunner,
   defineWorkflow,
-  OmegaRuntime,
-  ToolRegistry,
   toolStep,
 } from '@future-agi/omega-core';
 import type { AgentWorkflowCheckpoint, ToolDefinition } from '@future-agi/omega-core';
+import { runCheckpointedWorkflow } from './workflow-runner.js';
 import { Ledger } from './ledger.js';
 import type { Executor } from './executor.js';
 import type { TestResult } from './ledger.js';
 import { log } from './log.js';
 import { findProgram } from './program-path.js';
+import { retryBatch, type Delay } from './retry.js';
+import {
+  profileForBatch, seedFor, timeoutMultiplier, type ConditionProfile,
+} from './conditions.js';
 
 export function batchWorkflow(count: number, batchTool: ToolDefinition) {
   return defineWorkflow({
@@ -65,10 +67,6 @@ export async function loadCheckpoint(path: string): Promise<AgentWorkflowCheckpo
   }
 }
 
-const MAX_BATCH_ATTEMPTS = 5;
-const INITIAL_RETRY_DELAY_MS = 1_000;
-type Delay = (milliseconds: number) => Promise<void>;
-
 export async function executeBatch(options: {
   id: string;
   batch: number;
@@ -81,34 +79,49 @@ export async function executeBatch(options: {
 }): Promise<void> {
   const { id, batch, target, batchSize, ledger, executor, delay } = options;
   const writeLog = options.writeLog ?? log;
+  const run = ledger.getRun(id);
+  const requested = run?.conditions ?? ['normal'];
+  const savedCondition = ledger.setBatchCondition(id, batch,
+    profileForBatch(requested, batch), seedFor(id, batch));
   if (ledger.hasBatch(id, batch)) return;
-  for (let attempt = 1; attempt <= MAX_BATCH_ATTEMPTS; attempt += 1) {
-    await writeLog(id, `batch ${batch} attempt ${attempt} started`);
-    const results: TestResult[][] = [];
-    for (let iteration = 0; iteration < batchSize; iteration += 1) {
-      try {
-        results.push(await executor.execute(target, id, batch, iteration));
-      } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error);
-        await writeLog(id, `infrastructure batch=${batch} iteration=${iteration}: ${reason}`);
-        results.push([{ name: '__infrastructure__', outcome: 'infrastructure', reason }]);
+  const results = await retryBatch({
+    delay,
+    onRetry: async (attempt) => {
+      await writeLog(
+        id, `batch ${batch} attempt ${attempt} failed entirely due to infrastructure`,
+      );
+    },
+    execute: async () => {
+      const memory = process.memoryUsage();
+      ledger.recordActivity(id);
+      await writeLog(id, `batch ${batch} started condition=${savedCondition.profile} ` +
+        `seed=${savedCondition.seed} memory_rss_bytes=${memory.rss} ` +
+        `memory_heap_used_bytes=${memory.heapUsed}`);
+      const items: TestResult[][] = [];
+      for (let iteration = 0; iteration < batchSize; iteration += 1) {
+        try {
+          items.push(await executor.execute(target, id, batch, iteration, undefined,
+            savedCondition.profile, savedCondition.seed));
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          await writeLog(id, `infrastructure batch=${batch} iteration=${iteration}: ${reason}`);
+          items.push([{ name: '__infrastructure__', outcome: 'infrastructure', reason }]);
+        }
       }
-    }
-    if (results.every((items) => items.length > 0 &&
-      items.every((item) => item.outcome === 'infrastructure'))) {
-      await writeLog(id, `batch ${batch} attempt ${attempt} failed entirely due to infrastructure`);
-      if (attempt === MAX_BATCH_ATTEMPTS) {
-        throw new Error(`Batch ${batch} failed due to infrastructure after ${MAX_BATCH_ATTEMPTS} tries; run can be resumed`);
-      }
-      await delay(INITIAL_RETRY_DELAY_MS * 2 ** (attempt - 1));
-      continue;
-    }
-    ledger.recordBatch(id, batch, results);
-    await writeLog(id, `batch ${batch} finished`);
-    if (process.env.COINFLIP_TEST_CRASH_AFTER_LEDGER === String(batch)) {
-      process.kill(process.pid, 'SIGKILL');
-    }
-    return;
+      return items;
+    },
+    allInfrastructure: (items) => items.every((batchItems) => batchItems.length > 0 &&
+      batchItems.every((item) => item.outcome === 'infrastructure')),
+  }).catch((error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      `Batch ${batch} failed due to infrastructure after 5 tries; run can be resumed: ${message}`,
+    );
+  });
+  ledger.recordBatch(id, batch, results);
+  await writeLog(id, `batch ${batch} finished`);
+  if (process.env.COINFLIP_TEST_CRASH_AFTER_LEDGER === String(batch)) {
+    process.kill(process.pid, 'SIGKILL');
   }
 }
 
@@ -136,22 +149,6 @@ function createBatchTool(options: {
   };
 }
 
-function createWorkflowRunner(
-  id: string,
-  batches: number,
-  batchTool: ToolDefinition,
-): { runner: AgentWorkflowRunner; workflow: ReturnType<typeof batchWorkflow>['workflow']; checkpointPath: string } {
-  const tools = new ToolRegistry();
-  tools.register(batchTool);
-  const checkpointPath = resolve('.coinflip', `${id}.checkpoint`);
-  const runner = new AgentWorkflowRunner({
-    runtime: new OmegaRuntime({ tools }),
-    maxSupersteps: batches + 2,
-    onCheckpoint: (checkpoint) => saveCheckpoint(checkpointPath, checkpoint),
-  });
-  return { runner, workflow: batchWorkflow(batches, batchTool).workflow, checkpointPath };
-}
-
 export async function runBatches(options: {
   id: string;
   target: string;
@@ -161,35 +158,51 @@ export async function runBatches(options: {
   executor: Executor;
   resume?: boolean;
   delay?: Delay;
+  runKind?: 'run' | 'hunt';
+  maxFlakes?: number;
+  proveRuns?: number;
+  image?: string;
+  nodeArgs?: string[];
+  testFiles?: string[];
+  iterationTimeout?: number;
+  cpus?: number;
+  conditions?: ConditionProfile[];
+  workerModels?: string[];
+  publish?: string;
+  sonarProject?: string;
 }): Promise<void> {
   const { id, target, batches, batchSize, ledger, executor } = options;
   const revision = getTargetRevision(target);
   if (!options.resume) {
-    ledger.createRun(id, target, revision.commitId, revision.dirty, batches, batchSize);
+    ledger.createRun(id, target, revision.commitId, revision.dirty, batches, batchSize, {
+      kind: options.runKind, maxFlakes: options.maxFlakes, proveRuns: options.proveRuns,
+      image: options.image, nodeArgs: options.nodeArgs, testFiles: options.testFiles,
+      iterationTimeout: options.iterationTimeout, cpus: options.cpus,
+      conditions: options.conditions, workerModels: options.workerModels,
+      publish: options.publish, sonarProject: options.sonarProject, startedAt: Date.now(),
+    });
   }
   const run = ledger.getRun(id);
   if (!run) throw new Error(`Unknown run: ${ id }`);
+  await log(id, `configuration iteration-timeout=${run.iterationTimeout}s cpus=${run.cpus} ` +
+    `conditions=${run.conditions.join(',')}`);
   if (options.resume) {
     if (run.commitId !== revision.commitId || run.dirty !== revision.dirty) {
       throw new Error('Target commit or dirty state changed since run; refusing to resume');
     }
-    await log(id, 'resume');
+    ledger.recordResume(id);
+    await log(id, `resume at=${new Date().toISOString()}`);
     await executor.cleanup?.(id);
   }
-  const delay = options.delay ?? ((milliseconds) => new Promise((resolveDelay) => setTimeout(resolveDelay, milliseconds)));
+  const delay = options.delay ?? ((milliseconds) =>
+    new Promise((resolveDelay) => setTimeout(resolveDelay, milliseconds)));
   const batchTool = createBatchTool({
     id, target: run.target, batchSize: run.batchSize, ledger, executor, delay,
   });
-  const { runner, workflow, checkpointPath } = createWorkflowRunner(id, run.batches, batchTool);
-  const checkpoint = options.resume ? await loadCheckpoint(checkpointPath) : undefined;
-  const result = checkpoint
-    ? await runner.resume(workflow, { input: {} }, { checkpoint })
-    : await runner.run(workflow, { input: {} });
-  if (result.status !== 'succeeded') {
-    const failures = result.steps
-      .map((step) => `${step.nodeId}:${step.status}:${step.error ?? ''}`)
-      .join('; ');
-    throw new Error(`Workflow ended with status ${result.status}: ${failures}`);
-  }
+  await runCheckpointedWorkflow({
+    id, checkpointPath: resolve('.coinflip', `${id}.checkpoint`), steps: run.batches,
+    tools: [batchTool], workflow: batchWorkflow(run.batches, batchTool).workflow,
+    resume: Boolean(options.resume),
+  });
   await log(id, 'finish');
 }
