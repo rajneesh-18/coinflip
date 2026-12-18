@@ -1,87 +1,83 @@
 # Coinflip
 
-Coinflip repeatedly runs a Node.js test suite and records each batch in a SQLite ledger. It
-identifies tests that pass on some iterations and fail on others, while excluding infrastructure
-failures from flake counts. The `demo/planted-flakes` target contains four intermittent defects in
-source modules with tests that assert correct behavior, plus three stable tests.
+Your tests shouldn't be one.
+
+Flaky tests pass on some iterations and fail on others without code changes. Coinflip runs the test suite repeatedly overnight, detects intermittent failures, diagnoses causes, repairs code in worktrees, and proves fixes. Pull requests with proven fixes, quality gate reports, and run reports wait in the morning.
+
+## How it works
+
+1. Detect: Docker runs the test suite in batches across condition profiles, identifying tests that fail intermittently while excluding infrastructure errors.
+2. Diagnose: The Detective inspects failing tests and test output to produce a diagnosis, cause, and evidence brief.
+3. Fix: Fixer (= Tirion) reads the brief and applies a code repair inside a Git worktree.
+4. Inspect: The Skeptic reviews the fix against integrity rules, checking for assertion changes, test skipping, or hidden failures.
+5. Prove: Docker runs the proved test suite for the configured proof runs to verify zero failures.
+6. Publish: The publisher creates a Git branch, pushes it, and opens a GitHub pull request with detailed results.
+7. Gate: SonarQube Cloud analyzes the pull request commit and evaluates the quality gate status.
+8. Report: Coinflip writes a markdown report summarizing test outcomes, metrics, and statistics.
+
+Agents never merge.
 
 ## Quick start
 
-Requires Node.js 22.18+ and Docker. Build with `npm run build`, then run:
+Requires Node.js 22.18+, Docker, Tirion signed in, optional GEMINI_API_KEY, and gh only for --publish. Install dependencies with `npm install` and build with `npm run build`.
+
+Run the following commands on demo/planted-flakes:
 
 ```sh
 node dist/cli.js run --target ./demo/planted-flakes --batches 4 --batch-size 10 --run-id trial-1
+node dist/cli.js hunt --target ./demo/planted-flakes --batches 4 --batch-size 10 --run-id hunt-1
 node dist/cli.js status --run-id trial-1
+node dist/cli.js report --run-id trial-1
 ```
 
-Use `node dist/cli.js resume --run-id trial-1` to continue an interrupted run. The default image
-is `node:22-alpine`; select another image with `--image`. The target is mounted read-only and runs
-with networking disabled. Each iteration runs the target's complete Node test suite in one
-container, using Node's built-in test discovery unless `--test-file` is supplied. Coinflip's
-reporter records individual leaf tests, including their source file and nested suite names. The
-container has a
-writable `/tmp`, UTC timezone, and one CPU by default; adjust the per-iteration timeout and CPU
-quota with `--iteration-timeout <seconds>` (default `120`) and `--cpus <number>` (default `1`).
+The four flaky tests in demo/planted-flakes were planted for the demo.
 
-## Repair hunts
+## Hunt options and test conditions
 
-`coinflip hunt --target <dir> --run-id <id> [--batches N] [--batch-size N]
-[--max-flakes 3] [--prove-runs 300] [--image X]` first detects flakes, then diagnoses,
-repairs, inspects, and proves up to the configured number of flaky tests. Repair work happens in
-Git worktrees; the target checkout is not edited. Briefs and worker session data are kept under
-`.coinflip/work/<run-id>/`, outside those worktrees. The Fixer worker PID and process
-start time are
-written atomically to `worker.json`; the record is removed when the worker exits. Omega's session
-record identifies the supervisor, not the spawned worker, so Coinflip starts Tirion through a small
-wrapper that records the actual worker process. A successful proof is committed on the
-repair branch
-before proof and is reset if proof fails. Set `GEMINI_API_KEY` in the environment to enable
-the Detective and model review. If no model is available, diagnosis uses an evidence-only brief and
-the review records that it was skipped. Tirion runs with a clean inherited environment and manages
-its own sandbox; Coinflip does not wrap its shell in an outer confinement. `status` includes phase
-records and verdicts.
+### Hunt options
 
-The repair workflow is intentionally separate from a quality gate: SonarQube, pull requests, and
-the morning report are not implemented in this slice. Model-based review is skipped when no API key
-is set or the model is unavailable.
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `--run-id` | string | required | Unique identifier for the run. |
+| `--target` | string | required | Path to the target project directory. |
+| `--batches` | number | `1` | Number of test execution batches. |
+| `--batch-size` | number | `25` | Number of iterations per batch. |
+| `--max-flakes` | number | `3` | Maximum number of flaky tests to repair. |
+| `--min-hours` | number | none | Minimum hours to run. |
+| `--prove-runs` | number | `300` | Number of proof runs to verify fixes. |
+| `--image` | string | `node:22-alpine` | Docker image for test containers. |
+| `--iteration-timeout` | number | `120` | Per-iteration timeout in seconds. |
+| `--cpus` | number | `1` | CPU quota per container. |
+| `--conditions` | string | `normal` | Comma-separated condition profiles. |
+| `--node-arg` | string | none | Additional arguments for Node.js (multiple). |
+| `--test-file` | string | none | Specific test file relative to target (multiple). |
+| `--worker-model` | string | none | Worker model in provider/model format (multiple). |
+| `--publish` | string | none | GitHub repository for pull requests (`owner/repo`). |
+| `--sonar-project` | string | none | SonarQube project key. |
 
+### Test conditions
+
+| Condition Profile | Description |
+|---|---|
+| `normal` | Standard resource limits and tmpfs `/tmp`. |
+| `low-cpu` | Restricted CPU limit (`0.25`), tmpfs `/tmp`, doubled timeout. |
+| `disk-tmp` | Persistent disk temp directory without tmpfs. |
+| `slow-disk` | Persistent disk temp directory, doubled timeout. |
+| `busy` | Background CPU and memory load, tmpfs `/tmp`, doubled timeout. |
+| `order` | Randomized test file order using seeded shuffle, tmpfs `/tmp`. |
+
+## What it refuses to do
+
+The Skeptic rejects repairs that weaken or change what tests check, hide failures, remove randomness, load, or delays from tests so races are no longer seen, add skipped, todo, or only annotations, delete tests, or alter assertions. Test-only fixes (modifying test files instead of code under test) are flagged for human review as fixed in test code with a warning to check for a hidden bug. Proof requires zero failures across the configured proof runs. Zero failures in N runs means a failure rate probably below 3/N at 95% confidence, not absolute zero.
 
 ## Crash recovery
 
-Each batch is committed transactionally to the ledger. Omega executes one batch per workflow
-step and saves its complete checkpoint atomically (write, fsync, rename) after each superstep. On
-resume, Coinflip resumes from that checkpoint and refuses to run if the target's current commit or
-dirty state differs from the state recorded at run creation. A batch tool checks the ledger before
-running, so if a crash happens after a ledger commit but before its checkpoint, that batch is
-skipped rather than recorded twice. If there is no checkpoint yet, the workflow starts at the
-beginning and the ledger safely skips completed batches. On hunt resume, Coinflip checks a recorded
-Fixer worker's PID and start time before signaling it. It terminates the group, waits up to five
-seconds, then kills if needed. A worktree is reset when recovering a recorded worker. A reused
-PID is never signaled. Phase and proof-batch ledger records prevent completed crew phases and proof
-batches from running twice after a crash.
+Each test batch is committed transactionally to the SQLite ledger. Workflow checkpoints are saved atomically after each step to record progress. On resume, Coinflip verifies the target's commit and clean state against run creation. If a crash occurs after a ledger commit but before a checkpoint, the ledger prevents duplicate work. Hunt resume checks recorded Fixer worker PIDs and start times before terminating them safely. Worktrees are reset and reused PIDs are never signaled during recovery. Ledger records for completed phases and proof batches prevent repeating finished work. Crashes during workflow execution resume from the last saved checkpoint.
 
-Crash-recovery tests SIGKILL child hunts during diagnose, fix, inspect, and prove, then resume each
-in a fresh process. They check independent phase/proof records, worker cleanup, worktree and branch
-counts, and the accepted commit. Fixer tests use a fake Tirion executable; no live model or Tirion
-process is needed.
+## Limits
 
-Infrastructure errors (including spawn failures, timeouts, Docker infrastructure exit codes and
-missing or inconsistent reporter summaries) are excluded from flaky-test totals. If every iteration
-in a batch fails for infrastructure reasons, the batch is not committed; Coinflip logs the failure
-and retries with
-exponential backoff up to five attempts. The run then exits with a resumable error. Partially
-successful batches are committed, and `status` reports their infrastructure failure count.
+Only Node's built-in test runner is supported. No network access is permitted inside test containers (`--network none`). Proof is statistical rather than absolute. Model limits or quota exhaustion can stop a run, which can then be resumed.
 
 ## Development
 
-Tests run with `npm test`; `npm run typecheck` checks types. Development-only fake-executor
-controls are `COINFLIP_FAKE=1`, `COINFLIP_EXECUTIONS=<path>` for an independent execution record,
-`COINFLIP_FAKE_DELAY=<milliseconds>`, and the test-only crash hook
-`COINFLIP_TEST_CRASH_AFTER_LEDGER=<batch-index>`. These are not user configuration.
-
-## Not built yet
-
-There is no distributed worker/coordinator, hosted service, SonarQube integration, or
-pull-request automation. The worker record and recovery flow protect the local Fixer process but do
-not provide cross-host worker management. Docker behavior depends on the local Docker installation;
-this project does not manage Docker images or containers outside its own run labels.
+Tests run with `npm test`. Type checking runs with `npm run typecheck`. Development-only fake-executor controls are `COINFLIP_FAKE=1`, `COINFLIP_EXECUTIONS=<path>`, `COINFLIP_FAKE_DELAY=<milliseconds>`, and the test-only crash hook `COINFLIP_TEST_CRASH_AFTER_LEDGER=<batch-index>`.
