@@ -5,7 +5,6 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Ledger } from './ledger.js';
-import { parseJUnit } from './junit.js';
 
 test('batch idempotence and mixed outcome flake detection', () => {
   const directory = mkdtempSync(join(tmpdir(), 'ledger-'));
@@ -46,31 +45,6 @@ test('failed half-way batch insert rolls back batch and prior results', () => {
   assert.equal(ledger.hasBatch('r', 0), false);
   ledger.close();
   rmSync(directory, { recursive: true, force: true });
-});
-
-test('JUnit pass/fail/skipped nested and escaped', () => {
-  const results = parseJUnit(
-    '<testsuites><testsuite><testcase name="a&amp;b"/>' +
-    '<testcase name="nested"><failure message="expected&amp;actual">stack</failure></testcase>' +
-    '<testcase name="skip"><skipped/></testcase></testsuite></testsuites>',
-  );
-  assert.deepEqual(results.map((result) => result.outcome), ['passed', 'failed', 'skipped']);
-  assert.equal(results[0]?.name, 'a&b');
-  assert.equal(results[1]?.reason, 'expected&actual');
-});
-
-test('JUnit test identity includes file and nested describe names', () => {
-  const xml = '<testsuites><testsuite name="outer"><testsuite name="inner">' +
-    '<testcase name="same name"/></testsuite></testsuite></testsuites>';
-  const a = parseJUnit(xml, 'a.test.js')[0];
-  const b = parseJUnit(xml, 'b.test.js')[0];
-  assert.equal(a?.name, 'a.test.js :: outer > inner :: same name');
-  assert.equal(b?.name, 'b.test.js :: outer > inner :: same name');
-  assert.notEqual(a?.name, b?.name);
-});
-
-test('malformed JUnit rejected', () => {
-  assert.throws(() => parseJUnit('nonsense'));
 });
 
 test('failure messages are retained with a bounded length and phases migrate safely', () => {

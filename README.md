@@ -15,7 +15,12 @@ node dist/cli.js status --run-id trial-1
 
 Use `node dist/cli.js resume --run-id trial-1` to continue an interrupted run. The default image
 is `node:22-alpine`; select another image with `--image`. The target is mounted read-only and runs
-with networking disabled. The target must use Node's JUnit test reporter.
+with networking disabled. Each iteration runs the target's complete Node test suite in one
+container, using Node's built-in test discovery unless `--test-file` is supplied. Coinflip's
+reporter records individual leaf tests, including their source file and nested suite names. The
+container has a
+writable `/tmp`, UTC timezone, and one CPU by default; adjust the per-iteration timeout and CPU
+quota with `--iteration-timeout <seconds>` (default `120`) and `--cpus <number>` (default `1`).
 
 ## Repair hunts
 
@@ -60,8 +65,9 @@ counts, and the accepted commit. Fixer tests use a fake Tirion executable; no li
 process is needed.
 
 Infrastructure errors (including spawn failures, timeouts, Docker infrastructure exit codes and
-invalid JUnit output) are excluded from flaky-test totals. If every iteration in a batch fails for
-infrastructure reasons, the batch is not committed; Coinflip logs the failure and retries with
+missing or inconsistent reporter summaries) are excluded from flaky-test totals. If every iteration
+in a batch fails for infrastructure reasons, the batch is not committed; Coinflip logs the failure
+and retries with
 exponential backoff up to five attempts. The run then exits with a resumable error. Partially
 successful batches are committed, and `status` reports their infrastructure failure count.
 

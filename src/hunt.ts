@@ -26,6 +26,8 @@ export interface HuntOptions {
   image?: string;
   nodeArgs?: string[];
   testFiles?: string[];
+  iterationTimeout?: number;
+  cpus?: number;
   ledger: Ledger;
   executor: Executor;
   resume?: boolean;
@@ -118,6 +120,7 @@ export async function runHunt(options: HuntOptions): Promise<void> {
       batchSize: options.batchSize, ledger: options.ledger, executor: options.executor,
       runKind: 'hunt', maxFlakes: options.maxFlakes, proveRuns: options.proveRuns,
       image: options.image, nodeArgs: options.nodeArgs, testFiles: options.testFiles,
+      iterationTimeout: options.iterationTimeout, cpus: options.cpus,
     });
   } else {
     await runBatches({

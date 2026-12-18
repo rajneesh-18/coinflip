@@ -80,7 +80,9 @@ export async function executeBatch(options: {
   const results = await retryBatch({
     delay,
     onRetry: async (attempt) => {
-      await writeLog(id, `batch ${batch} attempt ${attempt} failed entirely due to infrastructure`);
+      await writeLog(
+        id, `batch ${batch} attempt ${attempt} failed entirely due to infrastructure`,
+      );
     },
     execute: async () => {
       await writeLog(id, `batch ${batch} started`);
@@ -150,6 +152,8 @@ export async function runBatches(options: {
   image?: string;
   nodeArgs?: string[];
   testFiles?: string[];
+  iterationTimeout?: number;
+  cpus?: number;
 }): Promise<void> {
   const { id, target, batches, batchSize, ledger, executor } = options;
   const revision = getTargetRevision(target);
@@ -157,10 +161,12 @@ export async function runBatches(options: {
     ledger.createRun(id, target, revision.commitId, revision.dirty, batches, batchSize, {
       kind: options.runKind, maxFlakes: options.maxFlakes, proveRuns: options.proveRuns,
       image: options.image, nodeArgs: options.nodeArgs, testFiles: options.testFiles,
+      iterationTimeout: options.iterationTimeout, cpus: options.cpus,
     });
   }
   const run = ledger.getRun(id);
   if (!run) throw new Error(`Unknown run: ${ id }`);
+  await log(id, `configuration iteration-timeout=${run.iterationTimeout}s cpus=${run.cpus}`);
   if (options.resume) {
     if (run.commitId !== revision.commitId || run.dirty !== revision.dirty) {
       throw new Error('Target commit or dirty state changed since run; refusing to resume');

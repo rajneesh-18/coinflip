@@ -5,8 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
-import { dockerArgs, selectTestFiles } from './docker-executor.js';
-import { isInfrastructureExit, parseJUnit } from './junit.js';
+import { dockerArgs, isInfrastructureExit } from './docker-executor.js';
 import { Ledger } from './ledger.js';
 import { executeBatch, loadCheckpoint, saveCheckpoint } from './runner.js';
 
@@ -19,23 +18,29 @@ test('docker arguments pass the full run id, readonly mount and image', () => {
     'coinflip-run-with-dashes-0-0',
     'run-with-dashes',
     'node:test',
-    undefined,
+    [],
     ['--import=./test-helpers/isolate-env.js'],
   );
   assert.equal(args[args.indexOf('--label') + 1], 'coinflip.run=run-with-dashes');
   assert.equal(args[args.indexOf('-v') + 1], '/workspace:/work:ro');
   assert.ok(args.includes('node:test'));
+  assert.ok(args.includes('--init'));
+  assert.ok(args.includes('--tmpfs'));
+  assert.ok(args.includes('/tmp'));
+  assert.ok(args.includes('TZ=UTC'));
+  assert.equal(args[args.indexOf('--cpus') + 1], '1');
+  assert.ok(args.some((arg) => arg.endsWith(':/coinflip/reporter.mjs:ro')));
   const nodeIndex = args.indexOf('node');
-  assert.deepEqual(args.slice(nodeIndex + 2, nodeIndex + 4), [
-    '--import=./test-helpers/isolate-env.js', '--test-reporter=junit',
+  assert.deepEqual(args.slice(nodeIndex + 2), [
+    '--test-reporter=/coinflip/reporter.mjs',
+    '--test-reporter-destination=stdout',
+    '--import=./test-helpers/isolate-env.js',
   ]);
-});
-
-test('saved test-file filters match worktree-prefixed proof paths', () => {
-  assert.deepEqual(selectTestFiles(
-    ['packages/demo/a.test.js', 'packages/demo/b.test.js'],
-    ['a.test.js'], 'packages/demo/a.test.js',
-  ), ['packages/demo/a.test.js']);
+  assert.deepEqual(dockerArgs(
+    '/workspace', 'n', 'r', 'node:test', ['a.test.js', 'b.test.js'], [], 2.5,
+  ).slice(-2), ['a.test.js', 'b.test.js']);
+  const customCpuArgs = dockerArgs('/workspace', 'n', 'r', 'node:test', [], [], 2.5);
+  assert.equal(customCpuArgs[customCpuArgs.indexOf('--cpus') + 1], '2.5');
 });
 
 test('docker exit classification distinguishes test failures from infrastructure', () => {
@@ -45,13 +50,6 @@ test('docker exit classification distinguishes test failures from infrastructure
     assert.equal(isInfrastructureExit(code, null), true);
   }
   assert.equal(isInfrastructureExit(null, 'SIGKILL'), true);
-});
-
-test('JUnit requires parseable cases and returns actual test outcomes', () => {
-  const xml = '<testsuite><testcase name="ok"/><testcase name="bad">' +
-    '<failure/></testcase></testsuite>';
-  assert.deepEqual(parseJUnit(xml).map(({ outcome }) => outcome), ['passed', 'failed']);
-  assert.throws(() => parseJUnit('<testsuite></testsuite>'));
 });
 
 test('checkpoint save and load persist the full checkpoint', async () => {
@@ -89,7 +87,10 @@ async function waitForLines(path: string, count: number): Promise<void> {
   throw new Error(`execution record did not reach ${count} lines`);
 }
 
-async function crashAndResume(options: { afterLedgerCommit: boolean; checkpointOnly?: boolean }): Promise<void> {
+async function crashAndResume(options: {
+  afterLedgerCommit: boolean;
+  checkpointOnly?: boolean;
+}): Promise<void> {
   const directory = await mkdtemp(join(tmpdir(), 'coinflip-crash-'));
   const record = join(directory, 'executions.txt');
   const target = join(directory, 'target');
@@ -109,7 +110,7 @@ async function crashAndResume(options: { afterLedgerCommit: boolean; checkpointO
   try {
     await waitForLines(record, options.afterLedgerCommit ? 3 : 4);
     if (options.afterLedgerCommit) {
-      await waitForLines(join(directory, 'runs', `${runId}.log`), 3);
+      await waitForLines(join(directory, 'runs', `${runId}.log`), 4);
     }
     child.kill('SIGKILL');
     await new Promise<void>((resolveExit) => child.once('close', () => resolveExit()));
@@ -171,7 +172,9 @@ test('SIGKILL after ledger commit before checkpoint recovers without rerunning',
   await crashAndResume({ afterLedgerCommit: true });
 });
 
-test('resume follows saved checkpoint even when completed batch is absent from ledger', async () => {
+test(
+  'resume follows saved checkpoint even when completed batch is absent from ledger',
+  async () => {
   await crashAndResume({ afterLedgerCommit: false, checkpointOnly: true });
 });
 
@@ -189,17 +192,19 @@ test('CLI saves image and repeatable node/test-file options for resume', async (
       'run', '--target', target, '--batches', '1', '--batch-size', '1',
       '--run-id', runId, '--image', 'node:test-image', '--node-arg', '--import=./helper.js',
       '--node-arg', '--conditions=development', '--test-file', 'a.test.js',
-      '--test-file', 'b.test.js',
+      '--test-file', 'b.test.js', '--iteration-timeout', '47.5', '--cpus', '2.25',
     ];
     const started = spawnCli(directory, env, args);
     assert.equal(await new Promise<number | null>((done) => started.once('close', done)), 0);
+    const runLog = await readFile(join(directory, 'runs', `${runId}.log`), 'utf8');
+    assert.match(runLog, /iteration-timeout=47.5s cpus=2.25/);
     const ledger = new Ledger(join(directory, '.coinflip', 'ledger.sqlite'));
     try {
       assert.deepEqual(ledger.getRun(runId), {
         id: runId, target, commitId: 'unknown', dirty: false, batches: 1, batchSize: 1,
         kind: 'run', maxFlakes: 3, proveRuns: 300, image: 'node:test-image',
         nodeArgs: ['--import=./helper.js', '--conditions=development'],
-        testFiles: ['a.test.js', 'b.test.js'],
+        testFiles: ['a.test.js', 'b.test.js'], iterationTimeout: 47.5, cpus: 2.25,
       });
     } finally {
       ledger.close();
@@ -315,18 +320,24 @@ test('resume refuses a changed recorded target revision before executing', async
     const run = spawnCli(directory, env, [
       'run', '--target', resolve('.'), '--batches', '1', '--batch-size', '1', '--run-id', runId,
     ]);
-    assert.equal(await new Promise<number | null>((resolveExit) => run.once('close', resolveExit)), 0);
+    const runCode = await new Promise<number | null>((resolveExit) =>
+      run.once('close', resolveExit));
+    assert.equal(runCode, 0);
     const database = new DatabaseSync(join(directory, '.coinflip', 'ledger.sqlite'));
     try {
-      database.prepare('UPDATE runs SET commit_id=? WHERE id=?').run('not-the-recorded-commit', runId);
+      database.prepare('UPDATE runs SET commit_id=? WHERE id=?')
+        .run('not-the-recorded-commit', runId);
     } finally {
       database.close();
     }
     const resumed = spawnCli(directory, env, ['resume', '--run-id', runId]);
     let stderr = '';
     resumed.stderr?.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
-    assert.equal(await new Promise<number | null>((resolveExit) => resumed.once('close', resolveExit)), 1);
-    assert.match(stderr, /^Target commit or dirty state changed since run; refusing to resume\n?$/);
+    const resumeCode = await new Promise<number | null>((resolveExit) =>
+      resumed.once('close', resolveExit));
+    assert.equal(resumeCode, 1);
+    const mismatch = /^Target commit or dirty state changed since run; refusing to resume\n?$/;
+    assert.match(stderr, mismatch);
     assert.equal((await readFile(record, 'utf8')).trim().split('\n').length, 1);
   } finally {
     await rm(directory, { recursive: true, force: true });

@@ -34,6 +34,8 @@ export interface RunRecord {
   image: string;
   nodeArgs: string[];
   testFiles: string[];
+  iterationTimeout: number;
+  cpus: number;
 }
 
 export class Ledger {
@@ -50,7 +52,8 @@ export class Ledger {
         kind TEXT NOT NULL DEFAULT 'run', max_flakes INTEGER NOT NULL DEFAULT 3,
         prove_runs INTEGER NOT NULL DEFAULT 300,
         image TEXT NOT NULL DEFAULT 'node:22-alpine',
-        node_args TEXT NOT NULL DEFAULT '[]', test_files TEXT NOT NULL DEFAULT '[]'
+        node_args TEXT NOT NULL DEFAULT '[]', test_files TEXT NOT NULL DEFAULT '[]',
+        iteration_timeout REAL NOT NULL DEFAULT 120, cpus REAL NOT NULL DEFAULT 1
       );
       CREATE TABLE IF NOT EXISTS batches (
         run_id TEXT NOT NULL, batch_index INTEGER NOT NULL, PRIMARY KEY(run_id, batch_index)
@@ -103,6 +106,8 @@ export class Ledger {
     this.ensureColumn('runs', 'image', "TEXT NOT NULL DEFAULT 'node:22-alpine'");
     this.ensureColumn('runs', 'node_args', "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn('runs', 'test_files', "TEXT NOT NULL DEFAULT '[]'");
+    this.ensureColumn('runs', 'iteration_timeout', 'REAL NOT NULL DEFAULT 120');
+    this.ensureColumn('runs', 'cpus', 'REAL NOT NULL DEFAULT 1');
     this.ensureColumn('results', 'reason', 'TEXT');
   }
 
@@ -155,22 +160,26 @@ export class Ledger {
     options: {
       kind?: 'run' | 'hunt'; maxFlakes?: number; proveRuns?: number;
       image?: string; nodeArgs?: string[]; testFiles?: string[];
+      iterationTimeout?: number; cpus?: number;
     } = {},
   ): void {
     this.db.prepare(`
       INSERT INTO runs(id,target,commit_id,dirty,batches,batch_size,kind,max_flakes,prove_runs,
-        image,node_args,test_files) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+        image,node_args,test_files,iteration_timeout,cpus)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     `).run(id, target, commitId, Number(dirty), batches, size,
       options.kind ?? 'run', options.maxFlakes ?? 3, options.proveRuns ?? 300,
       options.image ?? 'node:22-alpine', JSON.stringify(options.nodeArgs ?? []),
-      JSON.stringify(options.testFiles ?? []));
+      JSON.stringify(options.testFiles ?? []), options.iterationTimeout ?? 120,
+      options.cpus ?? 1);
   }
 
   getRun(id: string): RunRecord | undefined {
     const row = this.db.prepare(`
       SELECT id, target, commit_id AS commitId, dirty, batches, batch_size AS batchSize,
         kind, max_flakes AS maxFlakes, prove_runs AS proveRuns, image,
-        node_args AS nodeArgs, test_files AS testFiles
+        node_args AS nodeArgs, test_files AS testFiles,
+        iteration_timeout AS iterationTimeout, cpus
       FROM runs WHERE id=?
     `).get(id) as (Omit<RunRecord, 'dirty' | 'nodeArgs' | 'testFiles'> & {
       dirty: number; nodeArgs: string; testFiles: string;

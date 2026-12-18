@@ -37,9 +37,17 @@ function validateRunId(id: string): void {
   }
 }
 
-function positiveInteger(value: string, label: string): number {
+function positiveNumber(value: string, label: string): number {
   const number = Number(value);
-  if (!Number.isSafeInteger(number) || number <= 0) {
+  if (!Number.isFinite(number) || number <= 0) {
+    throw new Error(`${label} must be a positive number`);
+  }
+  return number;
+}
+
+function positiveInteger(value: string, label: string): number {
+  const number = positiveNumber(value, label);
+  if (!Number.isSafeInteger(number)) {
     throw new Error(`${label} must be a positive integer`);
   }
   return number;
@@ -63,6 +71,10 @@ async function main(): Promise<void> {
       const maxFlakes = positiveInteger(argument(args, '--max-flakes', '3'), '--max-flakes');
       const proveRuns = positiveInteger(argument(args, '--prove-runs', '300'), '--prove-runs');
       const image = argument(args, '--image', 'node:22-alpine');
+      const iterationTimeout = positiveNumber(
+        argument(args, '--iteration-timeout', '120'), '--iteration-timeout',
+      );
+      const cpus = positiveNumber(argument(args, '--cpus', '1'), '--cpus');
       const nodeArgs = repeatedArguments(args, '--node-arg');
       const testFiles = repeatedArguments(args, '--test-file');
       validateTestFiles(target, testFiles);
@@ -70,7 +82,8 @@ async function main(): Promise<void> {
       await log(id, 'hunt start');
       await runHunt({
         id, target, batches, batchSize, maxFlakes, proveRuns, image, nodeArgs, testFiles,
-        ledger, executor: makeExecutor({ image, nodeArgs, testFiles }),
+        iterationTimeout, cpus, ledger,
+        executor: makeExecutor({ image, nodeArgs, testFiles, iterationTimeout, cpus }),
       });
     } else if (command === 'run') {
       const targetArgument = argument(args, '--target');
@@ -81,19 +94,25 @@ async function main(): Promise<void> {
       const batchSize = positiveInteger(argument(args, '--batch-size', '25'), '--batch-size');
       if (ledger.getRun(id)) throw new Error(`Run ${id} already exists; use resume`);
       const image = argument(args, '--image', 'node:22-alpine');
+      const iterationTimeout = positiveNumber(
+        argument(args, '--iteration-timeout', '120'), '--iteration-timeout',
+      );
+      const cpus = positiveNumber(argument(args, '--cpus', '1'), '--cpus');
       const nodeArgs = repeatedArguments(args, '--node-arg');
       const testFiles = repeatedArguments(args, '--test-file');
       validateTestFiles(target, testFiles);
-      const executor = makeExecutor({ image, nodeArgs, testFiles });
+      const executor = makeExecutor({ image, nodeArgs, testFiles, iterationTimeout, cpus });
       await log(id, 'start');
       await runBatches({
         id, target, batches, batchSize, ledger, executor, image, nodeArgs, testFiles,
+        iterationTimeout, cpus,
       });
     } else if (command === 'resume') {
       const run = ledger.getRun(id);
       if (!run) throw new Error(`Unknown run: ${id}`);
       const executor = makeExecutor({
         image: run.image, nodeArgs: run.nodeArgs, testFiles: run.testFiles,
+        iterationTimeout: run.iterationTimeout, cpus: run.cpus,
       });
       if (run.kind === 'hunt') {
         await runHunt({
@@ -101,6 +120,7 @@ async function main(): Promise<void> {
           maxFlakes: run.maxFlakes,
           proveRuns: run.proveRuns, image: run.image,
           nodeArgs: run.nodeArgs, testFiles: run.testFiles,
+          iterationTimeout: run.iterationTimeout, cpus: run.cpus,
           ledger, executor, resume: true,
         });
       } else {
@@ -127,7 +147,11 @@ async function main(): Promise<void> {
 }
 
 function makeExecutor(config: {
-  image: string; nodeArgs: string[]; testFiles: string[];
+  image: string;
+  nodeArgs: string[];
+  testFiles: string[];
+  iterationTimeout: number;
+  cpus: number;
 }) {
   if (process.env.COINFLIP_FAKE === '1') {
     return new FakeExecutor(
@@ -136,7 +160,9 @@ function makeExecutor(config: {
       Number(process.env.COINFLIP_FAKE_DELAY ?? 0),
     );
   }
-  return new DockerExecutor(config.image, 120_000, config.nodeArgs, config.testFiles);
+  return new DockerExecutor(
+    config.image, config.iterationTimeout * 1000, config.nodeArgs, config.testFiles, config.cpus,
+  );
 }
 
 main().catch((error: unknown) => {

@@ -1,55 +1,34 @@
 import { spawn } from 'node:child_process';
-import { readdir } from 'node:fs/promises';
-import { join, relative, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { requireDocker } from './program-path.js';
 import type { Executor } from './executor.js';
 import type { TestResult } from './ledger.js';
-import { isInfrastructureExit, parseJUnit } from './junit.js';
+import { parseReporterOutput } from './reporter-output.js';
+
+const reporterPath = fileURLToPath(new URL('./reporter.js', import.meta.url));
 
 export function dockerArgs(
   target: string,
   name: string,
   runId: string,
   image = 'node:22-alpine',
-  testFile?: string,
+  testFiles: string[] = [],
   nodeArgs: string[] = [],
+  cpus = 1,
 ) {
   return [
-    'run', '--rm', '--name', name, '--label', `coinflip.run=${runId}`,
-    '--memory', '1g', '--cpus', '1', '--network', 'none',
-    '-v', `${target}:/work:ro`, '-w', '/work', image, 'node', '--test',
-    ...nodeArgs, '--test-reporter=junit', ...(testFile ? [testFile] : []),
+    'run', '--rm', '--init', '--name', name, '--label', `coinflip.run=${runId}`,
+    '--memory', '1g', '--cpus', String(cpus), '--network', 'none',
+    '-e', 'TZ=UTC', '--tmpfs', '/tmp',
+    '-v', `${target}:/work:ro`, '-v', `${reporterPath}:/coinflip/reporter.mjs:ro`,
+    '-w', '/work', image, 'node', '--test',
+    '--test-reporter=/coinflip/reporter.mjs',
+    '--test-reporter-destination=stdout', ...nodeArgs, ...testFiles,
   ];
 }
 
 function tail(value: string, length = 600): string {
   return value.slice(-length).trim();
-}
-
-export function selectTestFiles(
-  discovered: string[], configured: string[], requested?: string,
-): string[] {
-  const allowed = configured.length === 0 ? discovered : discovered.filter((file) =>
-    configured.some((item) => file === item || file.endsWith(`/${item}`)));
-  return requested ? allowed.filter((file) => file === requested) : allowed;
-}
-
-export async function discoverTestFiles(target: string): Promise<string[]> {
-  const files: string[] = [];
-  async function visit(directory: string): Promise<void> {
-    for (const entry of await readdir(directory, { withFileTypes: true })) {
-      if (entry.name === 'node_modules' || entry.name.startsWith('.')) continue;
-      const path = join(directory, entry.name);
-      if (entry.isDirectory()) await visit(path);
-      else if (/^(?:.*\.(?:test|spec)|.*[-_]test)\.(?:js|cjs|mjs|ts|cts|mts)$/.test(entry.name) ||
-        /^test\.(?:js|cjs|mjs|ts|cts|mts)$/.test(entry.name) ||
-        path.split(sep).includes('test') && /\.(?:js|cjs|mjs|ts|cts|mts)$/.test(entry.name)) {
-        files.push(relative(target, path).split(sep).join('/'));
-      }
-    }
-  }
-  await visit(target);
-  return files.sort((a, b) => a.localeCompare(b, 'en'));
 }
 
 function dockerRemove(name: string): Promise<void> {
@@ -63,12 +42,20 @@ function dockerRemove(name: string): Promise<void> {
   });
 }
 
+export function isInfrastructureExit(
+  code: number | null,
+  signal: NodeJS.Signals | null,
+): boolean {
+  return signal !== null || (code !== 0 && code !== 1);
+}
+
 export class DockerExecutor implements Executor {
   constructor(
     private readonly image = 'node:22-alpine',
     private readonly timeoutMs = 120_000,
     private readonly nodeArgs: string[] = [],
     private readonly testFiles: string[] = [],
+    private readonly cpus = 1,
   ) {}
 
   async execute(
@@ -78,25 +65,8 @@ export class DockerExecutor implements Executor {
     iteration: number,
     testFile?: string,
   ): Promise<TestResult[]> {
-    const discovered = await discoverTestFiles(target);
-    const files = selectTestFiles(discovered, this.testFiles, testFile);
-    if (files.length === 0) throw new Error('infrastructure:no Node test files found');
-    const results: TestResult[] = [];
-    for (const [fileIndex, file] of files.entries()) {
-      results.push(...await this.executeFile(target, runId, batch, iteration, file, fileIndex));
-    }
-    return results;
-  }
-
-  private async executeFile(
-    target: string,
-    runId: string,
-    batch: number,
-    iteration: number,
-    file: string,
-    fileIndex: number,
-  ): Promise<TestResult[]> {
-    const name = `coinflip-${runId}-${batch}-${iteration}-${fileIndex}`;
+    const files = testFile ? [testFile] : this.testFiles;
+    const name = `coinflip-${runId}-${batch}-${iteration}`;
     let output = '';
     let stderr = '';
     let timedOut = false;
@@ -105,7 +75,9 @@ export class DockerExecutor implements Executor {
       code: number | null;
       signal: NodeJS.Signals | null;
     }>((resolve) => {
-      const args = dockerArgs(target, name, runId, this.image, `/work/${file}`, this.nodeArgs);
+      const args = dockerArgs(
+        target, name, runId, this.image, files, this.nodeArgs, this.cpus,
+      );
       const child = spawn(requireDocker(), args, {
         stdio: ['ignore', 'pipe', 'pipe'],
       });
@@ -137,7 +109,7 @@ export class DockerExecutor implements Executor {
       );
     }
     try {
-      const results = parseJUnit(output, file);
+      const results = parseReporterOutput(output);
       if (isInfrastructureExit(exit.code, exit.signal)) {
         throw new Error(`docker exit ${exit.code ?? exit.signal}`);
       }
@@ -150,9 +122,10 @@ export class DockerExecutor implements Executor {
 
   async cleanup(runId: string): Promise<void> {
     const ids = await new Promise<string>((resolve, reject) => {
-      const child = spawn(requireDocker(), ['ps', '-aq', '--filter', `label=coinflip.run=${runId}`], {
-        stdio: ['ignore', 'pipe', 'ignore'],
-      });
+      const child = spawn(
+        requireDocker(), ['ps', '-aq', '--filter', `label=coinflip.run=${runId}`],
+        { stdio: ['ignore', 'pipe', 'ignore'] },
+      );
       let output = '';
       child.stdout?.on('data', (chunk: Buffer) => {
         output += chunk.toString();
@@ -166,4 +139,3 @@ export class DockerExecutor implements Executor {
     await Promise.all(ids.trim().split(/\s+/).filter(Boolean).map(dockerRemove));
   }
 }
-
