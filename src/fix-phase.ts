@@ -63,8 +63,8 @@ export async function fixPhase(
       `Failure message: ${failedProof[0]?.reason ?? 'none recorded'}`,
       `Previous diff:\n${oldDiff || 'none recorded'}`,
       attempt > 1 ? 'The same fix failed before; try a different cause.' : '',
-      'Fix the cause with the smallest safe change. Keep every test and assertion. ' +
-      'Do not skip tests, add retries, or change other files. Other tests in the file may ' +
+      'The bug may be in the code under test. Prefer fixing that code. Do not change any assertion. ' +
+      'Keep every test. Do not skip tests, add retries, or change other files. Other tests may ' +
       'be flaky; they are not your job. Check only this test with the exact command: ' +
       `\`${command}\`. Do not create or delete files, use git, or run anything else.`,
     ].join('\n');
@@ -95,7 +95,10 @@ export async function fixPhase(
     phase.state = result.changed && ['finished', 'failed'].includes(result.status)
       ? 'completed' : 'failed';
     if (result.output.includes('worker stopped early')) phase.flags = ['worker stopped early'];
-    phase.verdict = result.output || result.status;
+    phase.finalText = result.finalText;
+    phase.tokenUsage = result.tokenUsage;
+    phase.modelRequests = result.modelRequests;
+    phase.verdict = result.status === 'finished' ? 'finished' : result.status;
     await save(context, phase, started);
   } catch (error) {
     if (phase.state === 'running') {

@@ -17,6 +17,8 @@ export async function runCheckpointedWorkflow(options: {
   for (const tool of options.tools) registry.register(tool);
   const createRunner = () => new AgentWorkflowRunner({
     runtime: new OmegaRuntime({ tools: registry }),
+    // Ledger-backed tools are safe to repeat, so no tool journal is required.
+    journal: false,
     maxSupersteps: options.steps + 2,
     onCheckpoint: (checkpoint: AgentWorkflowCheckpoint) =>
       saveCheckpoint(options.checkpointPath, checkpoint),

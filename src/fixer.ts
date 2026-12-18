@@ -15,6 +15,9 @@ export interface FixResult {
   output: string;
   changed: boolean;
   sessionId: string;
+  finalText?: string;
+  tokenUsage?: string;
+  modelRequests?: number;
 }
 
 export function findTirion(): string {
@@ -38,6 +41,21 @@ function minimalEnvironment(): Record<string, string> {
     HOME: homedir(), LANG: process.env.LANG ?? 'C.UTF-8', TERM: process.env.TERM ?? 'dumb',
     PATH: '/usr/local/bin:/usr/bin:/bin',
   };
+}
+
+function resultMetadata(stdout: string): Pick<FixResult, 'finalText' | 'tokenUsage' | 'modelRequests'> {
+  try {
+    const value = JSON.parse(stdout) as Record<string, unknown>;
+    const finalText = typeof value.final_text === 'string' ? value.final_text : undefined;
+    const usage = value.token_usage ?? value.usage;
+    const tokenUsage = usage === undefined ? undefined : JSON.stringify(usage);
+    const requests = value.model_requests ?? value.num_model_requests;
+    const modelRequests = Number.isSafeInteger(requests) && Number(requests) >= 0
+      ? Number(requests) : undefined;
+    return { finalText, tokenUsage, modelRequests };
+  } catch {
+    return {};
+  }
 }
 
 function hasUsageLimit(stdout: string, stderr: string): boolean {
@@ -89,7 +107,9 @@ export async function runFixer(options: {
       cwd: options.worktree, env: minimalEnvironment(),
     });
     const finished = await supervisor.wait(session.id);
-    const output = [finished.result?.stdout ?? '', finished.result?.stderr ?? '',
+    const stdout = finished.result?.stdout ?? '';
+    const metadata = resultMetadata(stdout);
+    const output = [stdout, finished.result?.stderr ?? '',
       finished.error ?? ''].filter(Boolean).join('\n');
     const code = finished.result?.exitCode;
     if (hasUsageLimit(finished.result?.stdout ?? '', finished.result?.stderr ?? '')) {
@@ -108,7 +128,8 @@ export async function runFixer(options: {
       return { status: 'failed', output: `${output}${early}`, changed, sessionId: session.id };
     }
     const changed = await options.changed();
-    return { status: changed ? 'finished' : 'failed', output, changed, sessionId: session.id };
+    return { status: changed ? 'finished' : 'failed', output, changed,
+      sessionId: session.id, ...metadata };
   } finally {
     supervisor.dispose();
   }

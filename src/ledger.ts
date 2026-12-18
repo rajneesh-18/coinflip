@@ -18,6 +18,9 @@ export interface PhaseRecord {
   flags: string[];
   model: string;
   durationMs: number;
+  finalText?: string;
+  tokenUsage?: string;
+  modelRequests?: number;
   commitId?: string;
 }
 
@@ -82,7 +85,8 @@ export class Ledger {
         before_count INTEGER NOT NULL DEFAULT 0, after_count INTEGER NOT NULL DEFAULT 0,
         verdict TEXT NOT NULL DEFAULT '', flags TEXT NOT NULL DEFAULT '[]',
         model TEXT NOT NULL DEFAULT 'none', duration_ms INTEGER NOT NULL DEFAULT 0,
-        commit_id TEXT NOT NULL DEFAULT '',
+        commit_id TEXT NOT NULL DEFAULT '', final_text TEXT NOT NULL DEFAULT '',
+        token_usage TEXT NOT NULL DEFAULT '', model_requests INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY(run_id, test_name, phase, attempts)
       );
       CREATE TABLE IF NOT EXISTS hunt_outcomes (
@@ -109,6 +113,9 @@ export class Ledger {
     this.ensureColumn('runs', 'iteration_timeout', 'REAL NOT NULL DEFAULT 120');
     this.ensureColumn('runs', 'cpus', 'REAL NOT NULL DEFAULT 1');
     this.ensureColumn('results', 'reason', 'TEXT');
+    this.ensureColumn('phases', 'final_text', "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn('phases', 'token_usage', "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn('phases', 'model_requests', 'INTEGER NOT NULL DEFAULT 0');
   }
 
   private migratePhases(): void {
@@ -281,17 +288,19 @@ export class Ledger {
     this.db.prepare(`
       INSERT INTO phases
         (run_id,test_name,phase,attempts,state,before_count,after_count,verdict,flags,model,
-         duration_ms,commit_id)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+         duration_ms,commit_id,final_text,token_usage,model_requests)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(run_id,test_name,phase,attempts) DO UPDATE SET
         state=excluded.state, before_count=excluded.before_count,
         after_count=excluded.after_count, verdict=excluded.verdict,
         flags=excluded.flags, model=excluded.model, duration_ms=excluded.duration_ms,
-        commit_id=excluded.commit_id
+        commit_id=excluded.commit_id, final_text=excluded.final_text,
+        token_usage=excluded.token_usage, model_requests=excluded.model_requests
     `).run(
       id, record.testName, record.phase, record.attempts, record.state,
       record.beforeCount, record.afterCount, record.verdict,
       JSON.stringify(record.flags), record.model, record.durationMs, record.commitId ?? '',
+      record.finalText ?? '', record.tokenUsage ?? '', record.modelRequests ?? 0,
     );
   }
 
@@ -339,12 +348,16 @@ export class Ledger {
     const rows = this.db.prepare(`
       SELECT test_name AS testName, phase, state, attempts,
         before_count AS beforeCount, after_count AS afterCount, verdict,
-        flags, model, duration_ms AS durationMs, commit_id AS commitId
+        flags, model, duration_ms AS durationMs, commit_id AS commitId,
+        final_text AS finalText, token_usage AS tokenUsage, model_requests AS modelRequests
       FROM phases WHERE run_id=? ORDER BY test_name COLLATE BINARY, phase COLLATE BINARY, attempts
     `).all(id) as (Omit<PhaseRecord, 'flags'> & { flags: string })[];
     return rows.map((row) => {
       const phase = { ...row, flags: JSON.parse(row.flags) as string[] };
       if (!phase.commitId) delete (phase as Partial<typeof phase>).commitId;
+      if (!phase.finalText) delete (phase as Partial<typeof phase>).finalText;
+      if (!phase.tokenUsage) delete (phase as Partial<typeof phase>).tokenUsage;
+      if (!phase.modelRequests) delete (phase as Partial<typeof phase>).modelRequests;
       return phase;
     });
   }

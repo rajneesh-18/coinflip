@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { inspectDiff, reviewDiff, skepticPrompt } from './skeptic.js';
+import type { TestFileVersion } from './skeptic.js';
 
 const header = 'diff --git a/tests/a.test.js b/tests/a.test.js\n' +
   '--- a/tests/a.test.js\n+++ b/tests/a.test.js\n@@ -1 +1 @@\n';
@@ -8,7 +9,6 @@ const header = 'diff --git a/tests/a.test.js b/tests/a.test.js\n' +
 test('Skeptic rejects each deterministic cheating rule', async () => {
   const cases = [
     ['+test.skip("bad", () => {});', 'skipped'],
-    ['-assert.equal(value, 1);', 'assertion'],
     ['+for (let attempt = 0; attempt < 3; attempt += 1) assert.ok(value);', 'loop'],
     ['+try {} catch (error) {}', 'swallows'],
     ['+++ /dev/null\n-assert.ok(value);', 'deleted'],
@@ -36,11 +36,65 @@ test('Skeptic catches nested package files and counts assertion drops', () => {
     '--- a/demo/package.json\n+++ b/demo/package.json\n';
   assert.ok(inspectDiff(packageChange, '').rejected.some((item) => item.includes('dependencies')));
   const deletedLine = `${header}-assert.equal(value, 1);\n`;
-  assert.ok(inspectDiff(deletedLine, 'tests').rejected.some((item) => item.includes('assertion')));
+  assert.deepEqual(inspectDiff(deletedLine, 'tests').rejected, []);
   const moved = `${header}-  assert.equal(value, 1);\n+assert.equal(value, 1);\n`;
   assert.deepEqual(inspectDiff(moved, 'tests').rejected, []);
   const addedSkip = `${header}+test.todo('later');\n`;
   assert.ok(inspectDiff(addedSkip, 'tests').rejected.some((item) => item.includes('skipped')));
+});
+
+test('assertion integrity compares tokenized complete statements across test versions', () => {
+  const unchanged = (oldSource: string, newSource: string): Record<string, TestFileVersion> => ({
+    'tests/a.test.js': { oldSource, newSource },
+  });
+  const oldEqual = 'assert.equal(start, end);';
+  const cheat = inspectDiff(`${header}-${oldEqual}\n+assert.ok(end >= start);`, 'tests',
+    unchanged(oldEqual, 'assert.ok(end >= start);'));
+  assert.ok(cheat.rejected.some((reason) =>
+    reason.includes('assertion removed or changed') &&
+    reason.includes('assert.equal(start,end)')));
+
+  const expectChange = inspectDiff(`${header}-expect(value).toEqual(1);\n+expect(value).toBeTruthy();`,
+    'tests', unchanged('expect(value).toEqual(1);', 'expect(value).toBeTruthy();'));
+  assert.ok(expectChange.rejected.some((reason) => reason.includes('expect(value).toEqual(1)')));
+
+  const multiline = inspectDiff(`${header}-assert.equal(\n-  start,\n-  end,\n-);\n+assert.ok(end >= start);`, 'tests',
+    unchanged('assert.equal(start, end);', 'assert.ok(end >= start);'));
+  assert.ok(multiline.rejected.some((reason) => reason.includes('assert.equal(start,end)')));
+
+  const moved = inspectDiff(`${header}-assert.equal(value, 1);\n+  assert.equal(value, 1);`,
+    'tests', unchanged('assert.equal(value, 1);', '\n\nassert.equal(value, 1);'));
+  assert.deepEqual(moved.rejected, []);
+  assert.deepEqual(moved.flags, ['test file changed']);
+});
+
+test('changed test names, early returns, and external-cause timing controls are rejected', () => {
+  const inspect = (oldSource: string, newSource: string, diagnosis = '') => inspectDiff(
+    `${header}+const changed = true;`, 'tests',
+    { 'tests/a.test.js': { oldSource, newSource } }, diagnosis,
+  );
+  assert.ok(inspect("test('before', () => assert.ok(true));",
+    "test('after', () => assert.ok(true));").rejected.some((item) => item.includes('test name')));
+  assert.ok(inspect("test('same', () => assert.ok(true));",
+    "test('same', () => { return; assert.ok(true); });").rejected.some((item) =>
+    item.includes('returns early')));
+  assert.ok(inspect("test('same', () => assert.ok(true));",
+    "test('same', () => { Date.now(); assert.ok(true); });", 'cause in src/clock.js')
+    .rejected.some((item) => item.includes('controls time')));
+  assert.deepEqual(inspect("test('same', () => assert.ok(true));",
+    "test('same', () => { Date.now(); assert.ok(true); });", 'cause is an input race').rejected, []);
+});
+
+test('source-only fixes have no test flag and changed tests do', async () => {
+  const sourceOnly = await reviewDiff(`${header}+const value = 3;`, 'tests',
+    async () => ({ verdict: 'accept', reason: 'approved', model: 'reviewer' }), '', '', undefined, {});
+  assert.deepEqual(sourceOnly.flags, []);
+  const testChange = await reviewDiff(`${header}+const helper = true;`, 'tests',
+    async () => ({ verdict: 'accept', reason: 'approved', model: 'reviewer' }), '', '', undefined,
+    { 'tests/a.test.js': { oldSource: 'assert.equal(1, 1);',
+      newSource: 'assert.equal(1, 1);\nconst helper = true;' } });
+  assert.equal(testChange.verdict, 'accept');
+  assert.deepEqual(testChange.flags, ['test file changed']);
 });
 
 test('model rejection cannot override a deterministic rejection', async () => {
@@ -48,7 +102,9 @@ test('model rejection cannot override a deterministic rejection', async () => {
   const result = await reviewDiff(`${header}-expect(value).toEqual(1);`, 'tests', async () => {
     called = true;
     return { verdict: 'accept', reason: 'looks good', model: 'model' };
-  });
+  }, '', '', undefined, { 'tests/a.test.js': {
+    oldSource: 'expect(value).toEqual(1);', newSource: 'expect(value).toBeTruthy();',
+  } });
   assert.equal(result.verdict, 'reject');
   assert.equal(called, false);
 });

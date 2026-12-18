@@ -38,6 +38,8 @@ if (settings.mode === 'nonzero-changed') {
 }
 if (settings.mode === 'success' || settings.mode === 'retry') {
   writeFileSync(join(root, 'changed'), 'yes');
+  console.log(JSON.stringify({ final_text: 'worker summary', token_usage: { total_tokens: 17 },
+    model_requests: 3 }));
 }
 process.exit(0);
 `;
@@ -97,6 +99,9 @@ test('fixer succeeds with exact arguments and a minimal worker environment', asy
     const result = await execute(value);
     assert.equal(result.status, 'finished', result.output);
     assert.equal(result.changed, true);
+    assert.equal(result.finalText, 'worker summary');
+    assert.equal(result.tokenUsage, '{"total_tokens":17}');
+    assert.equal(result.modelRequests, 3);
     const captured = JSON.parse((await readFile(join(value.directory, 'args.jsonl'),
       'utf8')).trim()) as { args: string[]; gemini?: string; sonar?: string };
     assert.deepEqual(captured.args, [

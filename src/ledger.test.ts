@@ -58,12 +58,14 @@ test('failure messages are retained with a bounded length and phases migrate saf
   ledger.setPhase('r', {
     testName: 'flaky', phase: 'inspect', state: 'rejected', attempts: 2,
     beforeCount: 3, afterCount: 1, verdict: 'cheating diff', flags: ['added sleep'],
-    model: 'none', durationMs: 17,
+    model: 'none', durationMs: 17, finalText: 'summary', tokenUsage: '{"total":4}',
+    modelRequests: 2,
   });
   assert.deepEqual(ledger.phases('r')[0], {
     testName: 'flaky', phase: 'inspect', state: 'rejected', attempts: 2,
     beforeCount: 3, afterCount: 1, verdict: 'cheating diff', flags: ['added sleep'],
-    model: 'none', durationMs: 17,
+    model: 'none', durationMs: 17, finalText: 'summary', tokenUsage: '{"total":4}',
+    modelRequests: 2,
   });
   ledger.close();
   rmSync(directory, { recursive: true, force: true });

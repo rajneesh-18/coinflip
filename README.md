@@ -2,7 +2,8 @@
 
 Coinflip repeatedly runs a Node.js test suite and records each batch in a SQLite ledger. It
 identifies tests that pass on some iterations and fail on others, while excluding infrastructure
-failures from flake counts.
+failures from flake counts. The `demo/planted-flakes` target contains four intermittent defects in
+source modules with tests that assert correct behavior, plus three stable tests.
 
 ## Quick start
 

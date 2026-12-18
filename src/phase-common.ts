@@ -52,7 +52,7 @@ export async function save(
   phase.verdict = phase.verdict.slice(0, 2000);
   context.ledger.setPhase(context.id, phase);
   await log(context.id, `${phase.testName} ${phase.phase} ${phase.state} ` +
-    `attempt=${phase.attempts} verdict=${phase.verdict.replace(/\\s+/g, ' ').slice(0, 120)} ` +
+    `attempt=${phase.attempts} verdict=${phase.verdict.replace(/[\r\n]+/g, ' ').slice(0, 120)} ` +
     `model=${phase.model} duration_ms=${phase.durationMs}`);
 }
 
