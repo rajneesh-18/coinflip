@@ -6,6 +6,7 @@ import { DockerExecutor, FakeExecutor } from './executor.js';
 import { runBatches } from './runner.js';
 import { runHunt } from './hunt.js';
 import { log } from './log.js';
+import { writeReport } from './report.js';
 
 function argument(args: string[], key: string, fallback = ''): string {
   const index = args.indexOf(key);
@@ -79,6 +80,8 @@ async function main(): Promise<void> {
       const batches = positiveInteger(argument(args, '--batches', '1'), '--batches');
       const batchSize = positiveInteger(argument(args, '--batch-size', '25'), '--batch-size');
       const maxFlakes = positiveInteger(argument(args, '--max-flakes', '3'), '--max-flakes');
+      const minHoursValue = argument(args, '--min-hours');
+      const minHours = minHoursValue ? positiveNumber(minHoursValue, '--min-hours') : 0;
       const proveRuns = positiveInteger(argument(args, '--prove-runs', '300'), '--prove-runs');
       const image = argument(args, '--image', 'node:22-alpine');
       const iterationTimeout = positiveNumber(
@@ -111,6 +114,7 @@ async function main(): Promise<void> {
         id, target, batches, batchSize, maxFlakes, proveRuns, image, nodeArgs, testFiles,
         iterationTimeout, cpus, ledger, publish, sonarProject,
         executor: makeExecutor({ image, nodeArgs, testFiles, iterationTimeout, cpus }),
+        ...(minHours ? { minHours } : {}),
       });
     } else if (command === 'run') {
       const targetArgument = argument(args, '--target');
@@ -150,6 +154,9 @@ async function main(): Promise<void> {
           iterationTimeout: run.iterationTimeout, cpus: run.cpus,
           ledger, executor, resume: true, publish: run.publish,
           sonarProject: run.sonarProject,
+          ...(argument(args, '--min-hours') ? {
+            minHours: positiveNumber(argument(args, '--min-hours'), '--min-hours'),
+          } : {}),
         });
       } else {
         await runBatches({
@@ -157,6 +164,9 @@ async function main(): Promise<void> {
           ledger, executor, resume: true,
         });
       }
+    } else if (command === 'report') {
+      const path = await writeReport(ledger, id);
+      console.log(path);
     } else if (command === 'status') {
       const status = {
         run: ledger.getRun(id),

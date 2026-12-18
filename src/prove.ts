@@ -48,6 +48,10 @@ export async function proveFix(options: {
         await writeLog(options.id, `prove infrastructure retry ${retry} for batch ${batch}`);
       },
       execute: async () => {
+        const memory = process.memoryUsage();
+        options.ledger.recordActivity(options.id);
+        await writeLog(options.id, `prove batch ${batch} started ` +
+          `memory_rss_bytes=${memory.rss} memory_heap_used_bytes=${memory.heapUsed}`);
         const items: TestResult[][] = [];
         for (let iteration = 0; iteration < size; iteration += 1) {
           try {

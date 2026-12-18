@@ -82,6 +82,9 @@ function options(value: Fixture, testExecutor: Executor, overrides: {
   publisher?: PublisherDriver;
   sonar?: { fetcher?: typeof fetch; now?: () => number;
     wait?: (milliseconds: number) => Promise<void> };
+  minHours?: number;
+  now?: () => number;
+  wait?: (milliseconds: number) => Promise<void>;
 } = {}) {
   process.env.GEMINI_API_KEY = 'test-key';
   return {
@@ -100,6 +103,9 @@ function options(value: Fixture, testExecutor: Executor, overrides: {
     })),
     beforePhase: overrides.beforePhase,
     connectionDelay: overrides.connectionDelay,
+    ...(overrides.minHours ? { minHours: overrides.minHours } : {}),
+    ...(overrides.now ? { now: overrides.now } : {}),
+    ...(overrides.wait ? { wait: overrides.wait } : {}),
     ...(overrides.publisher ? { publish: 'owner/repo', sonarProject: 'owner_project',
       publisher: overrides.publisher, sonar: overrides.sonar } : {}),
   };
@@ -120,6 +126,8 @@ test('hunt fixes a flake on its first attempt and commits only the fix', async (
     '--show-current'], { encoding: 'utf8' }).trim();
   try {
     await run(value, executor(['bug.test.js :: flaky']));
+    const report = await readFile(join(value.directory, 'runs', `${value.id}.report.md`), 'utf8');
+    assert.match(report, /Outcome: fixed_not_published/);
     assert.equal(value.ledger.outcome(value.id, 'bug.test.js :: flaky'), 'fixed_not_published',
       JSON.stringify({ phases: value.ledger.phases(value.id),
         proofs: value.ledger.proofResults(value.id, 'bug.test.js :: flaky', 1) }));
@@ -312,6 +320,11 @@ test('a thrown fixer is retried without repeating completed diagnosis', async ()
   };
   try {
     await assert.rejects(runHunt(settings), /temporary failure/);
+    const earlyReport = await readFile(
+      join(value.directory, 'runs', `${value.id}.report.md`), 'utf8',
+    );
+    assert.match(earlyReport, /after: not proved/);
+    assert.ok(!earlyReport.includes('Outcome: fixed.'));
     await runHunt({ ...settings, resume: true });
     assert.equal(diagnosisCalls, 1);
     assert.equal(fixerCalls, 2);
@@ -627,6 +640,58 @@ test('publisher refuses mismatched origin before push or pull request creation',
       publisher, sonar: { fetcher: async () => new Response('{}') },
     })), /origin does not match/);
     assert.equal(pushes, 0);
+  } finally {
+    if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = oldKey;
+    await cleanup(value);
+  }
+});
+
+test('monitoring discovers and repairs a new flake when a slot remains', async () => {
+  const value = await fixture();
+  const oldKey = process.env.GEMINI_API_KEY;
+  let clock = Date.now();
+  const flakyName = 'bug.test.js :: monitoring-only';
+  const monitoringExecutor: Executor = {
+    execute: async (_target, _id, _batch, iteration, testFile) => {
+      if (testFile) return [{ name: `${testFile} :: monitoring-only`, outcome: 'passed' }];
+      return [
+        { name: 'bug.test.js :: flaky', outcome: iteration === 0 ? 'passed' : 'failed' },
+        { name: flakyName, outcome: iteration === 0 ? 'passed' : 'failed' },
+      ];
+    },
+  };
+  try {
+    const settings = options(value, monitoringExecutor, {
+      maxFlakes: 2,
+      minHours: 0.000001,
+      now: () => clock,
+      wait: async (milliseconds) => { clock += milliseconds; },
+    });
+    await runHunt(settings);
+    assert.ok(value.ledger.savedFlakes(value.id).some((flake) => flake.name === flakyName));
+    assert.equal(value.ledger.outcome(value.id, flakyName), 'fixed_not_published');
+  } finally {
+    if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = oldKey;
+    await cleanup(value);
+  }
+});
+
+test('minimum monitoring time uses the injected clock and logs monitoring batches', async () => {
+  const value = await fixture();
+  const oldKey = process.env.GEMINI_API_KEY;
+  let clock = Date.now();
+  try {
+    const settings = options(value, executor(['bug.test.js :: flaky']), {
+      minHours: 0.000001,
+      now: () => clock,
+      wait: async (milliseconds) => { clock += milliseconds; },
+    });
+    await runHunt(settings);
+    assert.ok(value.ledger.monitoringCount(value.id) > 0);
+    const log = await readFile(join(value.directory, 'runs', `${value.id}.log`), 'utf8');
+    assert.match(log, /monitoring batch=0 branch=original/);
   } finally {
     if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = oldKey;

@@ -7,6 +7,7 @@ import type { Ledger } from './ledger.js';
 import { runCheckpointedWorkflow } from './workflow-runner.js';
 import { runBatches } from './runner.js';
 import { log } from './log.js';
+import { writeReport } from './report.js';
 import { stopRecordedWorker, workerRecordPath } from './worker-process.js';
 import {
   diagnosePhase, fixPhase, inspectPhase, markExhausted, publishPhase, gatePhase,
@@ -41,6 +42,9 @@ export interface HuntOptions {
   sonarProject?: string;
   publisher?: HuntPhaseContext['publisher'];
   sonar?: HuntPhaseContext['sonar'];
+  minHours?: number;
+  now?: () => number;
+  wait?: (milliseconds: number) => Promise<void>;
 }
 
 interface PhaseInput {
@@ -101,7 +105,7 @@ function huntWorkflow(maxFlakes: number, tool: ToolDefinition) {
   return defineWorkflow({ name: 'Coinflip hunt', steps });
 }
 
-export async function runHunt(options: HuntOptions): Promise<void> {
+async function runHuntWork(options: HuntOptions): Promise<void> {
   if (options.resume) {
     const recordPath = workerRecordPath(options.id);
     const hasWorkerRecord = existsSync(recordPath);
@@ -189,5 +193,86 @@ export async function runHunt(options: HuntOptions): Promise<void> {
       }
     }
   }
+  if (options.minHours) await monitorAfterRepair(options, context);
   await log(options.id, 'hunt finish');
+}
+
+async function monitorAfterRepair(
+  options: HuntOptions, context: HuntPhaseContext,
+): Promise<void> {
+  const now = options.now ?? Date.now;
+  const wait = options.wait ?? ((milliseconds: number) =>
+    new Promise((done) => setTimeout(done, milliseconds)));
+  const startedAt = options.ledger.reportStats(options.id).startedAt;
+  const deadline = startedAt + options.minHours! * 60 * 60 * 1000;
+  let batch = 0;
+  while (now() < deadline) {
+    const branches = [{ label: 'original', target: options.target }];
+    for (const flake of options.ledger.savedFlakes(options.id)) {
+      const outcome = options.ledger.outcome(options.id, flake.name);
+      if (!['fixed', 'fixed_not_published', 'ready_for_review'].includes(outcome)) continue;
+      const inspection = [3, 2, 1].map((attempt) =>
+        options.ledger.phase(options.id, flake.name, 'inspect', attempt))
+        .find((phase) => phase?.commitId);
+      if (!inspection?.commitId) continue;
+      const tree = createWorktree({ target: options.target, runId: options.id,
+        testName: flake.name, commitId: inspection.commitId, preserveExisting: true });
+      branches.push({ label: flake.name, target: tree.path });
+    }
+    for (const branch of branches) {
+      const memory = process.memoryUsage();
+      await log(options.id, `monitoring batch=${batch} branch=${branch.label} ` +
+        `memory_rss_bytes=${memory.rss} memory_heap_used_bytes=${memory.heapUsed}`);
+      const rows: import('./ledger.js').TestResult[][] = [];
+      for (let iteration = 0; iteration < options.batchSize; iteration += 1) {
+        try {
+          rows.push(await options.executor.execute(branch.target, options.id, batch,
+            iteration));
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          rows.push([{ name: '__infrastructure__', outcome: 'infrastructure', reason }]);
+        }
+      }
+      options.ledger.recordMonitoringBatch(options.id, batch, branch.label, rows);
+    }
+    batch += 1;
+    const existing = options.ledger.savedFlakes(options.id);
+    const knownNames = new Set(existing.map((flake) => flake.name));
+    const capacity = options.maxFlakes - existing.length;
+    const discovered = options.ledger.monitoringFlakes(options.id)
+      .filter((flake) => !knownNames.has(flake.name)).slice(0, Math.max(0, capacity));
+    if (discovered.length > 0) {
+      options.ledger.setFlakes(options.id, [...existing, ...discovered]);
+      for (const flake of discovered) await repairMonitoringFlake(context, flake);
+    }
+    const remaining = deadline - now();
+    if (remaining > 0) await wait(Math.min(60_000, remaining));
+  }
+}
+
+async function repairMonitoringFlake(
+  context: HuntPhaseContext, flake: HuntFlake,
+): Promise<void> {
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    await diagnosePhase(context, flake, attempt);
+    await fixPhase(context, flake, attempt);
+    await inspectPhase(context, flake, attempt);
+    await provePhase(context, flake, attempt);
+    if (context.publishEnabled) {
+      await publishPhase(context, flake, attempt);
+      await gatePhase(context, flake, attempt, context.sonar);
+    }
+    const outcome = context.ledger.outcome(context.id, flake.name);
+    if (['fixed', 'fixed_not_published', 'ready_for_review', 'needs_you']
+      .includes(outcome)) return;
+  }
+  markExhausted(context, flake);
+}
+
+export async function runHunt(options: HuntOptions): Promise<void> {
+  try {
+    await runHuntWork(options);
+  } finally {
+    await writeReport(options.ledger, options.id);
+  }
 }

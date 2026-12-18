@@ -200,12 +200,15 @@ test('CLI saves image and repeatable node/test-file options for resume', async (
     assert.match(runLog, /iteration-timeout=47.5s cpus=2.25/);
     const ledger = new Ledger(join(directory, '.coinflip', 'ledger.sqlite'));
     try {
+      assert.ok((ledger.getRun(runId)?.startedAt ?? 0) > 0);
       assert.deepEqual(ledger.getRun(runId), {
         id: runId, target, commitId: 'unknown', dirty: false, batches: 1, batchSize: 1,
         kind: 'run', maxFlakes: 3, proveRuns: 300, image: 'node:test-image',
         nodeArgs: ['--import=./helper.js', '--conditions=development'],
         testFiles: ['a.test.js', 'b.test.js'], iterationTimeout: 47.5, cpus: 2.25,
         publish: '', sonarProject: '',
+        startedAt: ledger.getRun(runId)?.startedAt,
+        activeMs: 0,
       });
     } finally {
       ledger.close();

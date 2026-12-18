@@ -85,7 +85,10 @@ export async function executeBatch(options: {
       );
     },
     execute: async () => {
-      await writeLog(id, `batch ${batch} started`);
+      const memory = process.memoryUsage();
+      ledger.recordActivity(id);
+      await writeLog(id, `batch ${batch} started memory_rss_bytes=${memory.rss} ` +
+        `memory_heap_used_bytes=${memory.heapUsed}`);
       const items: TestResult[][] = [];
       for (let iteration = 0; iteration < batchSize; iteration += 1) {
         try {
@@ -164,7 +167,7 @@ export async function runBatches(options: {
       kind: options.runKind, maxFlakes: options.maxFlakes, proveRuns: options.proveRuns,
       image: options.image, nodeArgs: options.nodeArgs, testFiles: options.testFiles,
       iterationTimeout: options.iterationTimeout, cpus: options.cpus,
-      publish: options.publish, sonarProject: options.sonarProject,
+      publish: options.publish, sonarProject: options.sonarProject, startedAt: Date.now(),
     });
   }
   const run = ledger.getRun(id);
@@ -174,7 +177,8 @@ export async function runBatches(options: {
     if (run.commitId !== revision.commitId || run.dirty !== revision.dirty) {
       throw new Error('Target commit or dirty state changed since run; refusing to resume');
     }
-    await log(id, 'resume');
+    ledger.recordResume(id);
+    await log(id, `resume at=${new Date().toISOString()}`);
     await executor.cleanup?.(id);
   }
   const delay = options.delay ?? ((milliseconds) =>

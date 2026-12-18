@@ -27,6 +27,8 @@ export interface PhaseRecord {
 
 export interface RunRecord {
   id: string;
+  startedAt: number;
+  activeMs: number;
   target: string;
   commitId: string;
   dirty: boolean;
@@ -60,7 +62,9 @@ export class Ledger {
         image TEXT NOT NULL DEFAULT 'node:22-alpine',
         node_args TEXT NOT NULL DEFAULT '[]', test_files TEXT NOT NULL DEFAULT '[]',
         iteration_timeout REAL NOT NULL DEFAULT 120, cpus REAL NOT NULL DEFAULT 1,
-        publish TEXT NOT NULL DEFAULT '', sonar_project TEXT NOT NULL DEFAULT ''
+        publish TEXT NOT NULL DEFAULT '', sonar_project TEXT NOT NULL DEFAULT '',
+        started_at INTEGER NOT NULL DEFAULT 0, active_ms INTEGER NOT NULL DEFAULT 0,
+        last_active_at INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS batches (
         run_id TEXT NOT NULL, batch_index INTEGER NOT NULL, PRIMARY KEY(run_id, batch_index)
@@ -105,6 +109,13 @@ export class Ledger {
       CREATE TABLE IF NOT EXISTS hunt_detection (
         run_id TEXT PRIMARY KEY
       );
+      CREATE TABLE IF NOT EXISTS resumes (
+        run_id TEXT NOT NULL, resumed_at INTEGER NOT NULL, gap_ms INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS monitoring_results (
+        run_id TEXT NOT NULL, batch_index INTEGER NOT NULL, branch TEXT NOT NULL,
+        iteration INTEGER NOT NULL, name TEXT NOT NULL, outcome TEXT NOT NULL, reason TEXT
+      );
     `);
     this.migratePhases();
     this.ensureColumn('runs', 'dirty', 'INTEGER NOT NULL DEFAULT 0');
@@ -118,6 +129,10 @@ export class Ledger {
     this.ensureColumn('runs', 'cpus', 'REAL NOT NULL DEFAULT 1');
     this.ensureColumn('runs', 'publish', "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn('runs', 'sonar_project', "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn('runs', 'started_at', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('runs', 'active_ms', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('runs', 'last_active_at', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('resumes', 'gap_ms', 'INTEGER NOT NULL DEFAULT 0');
     this.ensureColumn('results', 'reason', 'TEXT');
     this.ensureColumn('phases', 'final_text', "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn('phases', 'token_usage', "TEXT NOT NULL DEFAULT ''");
@@ -174,17 +189,20 @@ export class Ledger {
       kind?: 'run' | 'hunt'; maxFlakes?: number; proveRuns?: number;
       image?: string; nodeArgs?: string[]; testFiles?: string[];
       iterationTimeout?: number; cpus?: number; publish?: string; sonarProject?: string;
+      startedAt?: number;
     } = {},
   ): void {
     this.db.prepare(`
       INSERT INTO runs(id,target,commit_id,dirty,batches,batch_size,kind,max_flakes,prove_runs,
-        image,node_args,test_files,iteration_timeout,cpus,publish,sonar_project)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        image,node_args,test_files,iteration_timeout,cpus,publish,sonar_project,started_at,
+        last_active_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     `).run(id, target, commitId, Number(dirty), batches, size,
       options.kind ?? 'run', options.maxFlakes ?? 3, options.proveRuns ?? 300,
       options.image ?? 'node:22-alpine', JSON.stringify(options.nodeArgs ?? []),
       JSON.stringify(options.testFiles ?? []), options.iterationTimeout ?? 120,
-      options.cpus ?? 1, options.publish ?? '', options.sonarProject ?? '');
+      options.cpus ?? 1, options.publish ?? '', options.sonarProject ?? '',
+      options.startedAt ?? Date.now(), options.startedAt ?? Date.now());
   }
 
   getRun(id: string): RunRecord | undefined {
@@ -192,7 +210,8 @@ export class Ledger {
       SELECT id, target, commit_id AS commitId, dirty, batches, batch_size AS batchSize,
         kind, max_flakes AS maxFlakes, prove_runs AS proveRuns, image,
         node_args AS nodeArgs, test_files AS testFiles,
-        iteration_timeout AS iterationTimeout, cpus, publish, sonar_project AS sonarProject
+        iteration_timeout AS iterationTimeout, cpus, publish, sonar_project AS sonarProject,
+        started_at AS startedAt, active_ms AS activeMs
       FROM runs WHERE id=?
     `).get(id) as (Omit<RunRecord, 'dirty' | 'nodeArgs' | 'testFiles'> & {
       dirty: number; nodeArgs: string; testFiles: string;
@@ -221,6 +240,7 @@ export class Ledger {
         }));
       }
       this.db.exec('COMMIT');
+      this.recordActivity(id);
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;
@@ -276,6 +296,7 @@ export class Ledger {
         }));
       }
       this.db.exec('COMMIT');
+      this.recordActivity(id);
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;
@@ -308,6 +329,7 @@ export class Ledger {
       JSON.stringify(record.flags), record.model, record.durationMs, record.commitId ?? '',
       record.finalText ?? '', record.tokenUsage ?? '', record.modelRequests ?? 0,
     );
+    this.recordActivity(id);
   }
 
   phase(id: string, testName: string, phase: string, attempt: number): PhaseRecord | undefined {
@@ -366,6 +388,111 @@ export class Ledger {
       if (!phase.modelRequests) delete (phase as Partial<typeof phase>).modelRequests;
       return phase;
     });
+  }
+
+  recordMonitoringBatch(
+    id: string, batch: number, branch: string, results: TestResult[][],
+  ): void {
+    const insert = this.db.prepare(`INSERT INTO monitoring_results
+      VALUES(?,?,?,?,?,?,?)`);
+    results.forEach((items, iteration) => items.forEach((item) => insert.run(
+      id, batch, branch, iteration, item.name, item.outcome, item.reason?.slice(0, 2000) ?? null,
+    )));
+    this.recordActivity(id);
+  }
+
+  monitoringFlakes(id: string): { name: string; failed: number; total: number }[] {
+    return this.db.prepare(`
+      SELECT name, SUM(outcome='failed') AS failed, COUNT(*) AS total
+      FROM monitoring_results WHERE run_id=? AND outcome IN ('passed','failed')
+      GROUP BY name HAVING SUM(outcome='failed')>0 AND SUM(outcome='passed')>0
+      ORDER BY name COLLATE BINARY
+    `).all(id) as { name: string; failed: number; total: number }[];
+  }
+
+  monitoringCount(id: string): number {
+    const row = this.db.prepare(`SELECT COUNT(*) AS count FROM monitoring_results
+      WHERE run_id=?`).get(id) as { count: number };
+    return row.count;
+  }
+
+  recordActivity(id: string, at = Date.now()): void {
+    this.db.prepare('UPDATE runs SET last_active_at=? WHERE id=?').run(at, id);
+  }
+
+  recordResume(id: string, at = Date.now()): void {
+    const row = this.db.prepare('SELECT last_active_at FROM runs WHERE id=?').get(id) as
+      { last_active_at: number } | undefined;
+    const gap = Math.max(0, at - (row?.last_active_at ?? at));
+    this.db.prepare('INSERT INTO resumes(run_id,resumed_at,gap_ms) VALUES(?,?,?)')
+      .run(id, at, gap);
+    this.recordActivity(id, at);
+  }
+
+  private resumeGaps(id: string): number {
+    const statement = 'SELECT COALESCE(SUM(gap_ms),0) AS total FROM resumes WHERE run_id=?';
+    const row = this.db.prepare(statement).get(id) as { total: number };
+    return row.total;
+  }
+
+  resumeCount(id: string): number {
+    const row = this.db.prepare('SELECT COUNT(*) AS count FROM resumes WHERE run_id=?')
+      .get(id) as { count: number };
+    return row.count;
+  }
+
+  reportStats(id: string): {
+    startedAt: number; results: number; infrastructure: number; modelCalls: number;
+    tokens: number; elapsedMs: number;
+  } {
+    const run = this.getRun(id);
+    const totals = this.db.prepare(`
+      SELECT
+        (SELECT COUNT(*) FROM results WHERE run_id=?) +
+        (SELECT COUNT(*) FROM proof_results WHERE run_id=?) +
+        (SELECT COUNT(*) FROM monitoring_results WHERE run_id=?) AS results,
+        (SELECT COUNT(*) FROM results WHERE run_id=? AND outcome='infrastructure') +
+        (SELECT COUNT(*) FROM proof_results WHERE run_id=? AND outcome='infrastructure') +
+        (SELECT COUNT(*) FROM monitoring_results WHERE run_id=? AND outcome='infrastructure')
+          AS infrastructure
+    `).get(id, id, id, id, id, id) as {
+      results: number; infrastructure: number;
+    };
+    const model = this.db.prepare(`
+      SELECT COALESCE(SUM(model_requests),0) +
+        COALESCE(SUM(CASE WHEN model!='none' AND model_requests=0 THEN 1 ELSE 0 END),0)
+          AS calls,
+        GROUP_CONCAT(token_usage, '|') AS usages FROM phases WHERE run_id=?
+    `).get(id) as { calls: number; usages: string | null };
+    let tokens = 0;
+    for (const usage of model.usages?.split('|') ?? []) {
+      try {
+        const data = JSON.parse(usage) as Record<string, unknown>;
+        const total = data.total_tokens ?? data.totalTokens ?? data.total;
+        if (typeof total === 'number') {
+          tokens += total;
+        } else {
+          for (const [key, value] of Object.entries(data)) {
+            if (key.toLowerCase().includes('token') && typeof value === 'number') {
+              tokens += value;
+            }
+          }
+        }
+      } catch { /* Unknown token formats remain unavailable. */ }
+    }
+    return {
+      startedAt: run?.startedAt ?? 0, results: totals.results,
+      infrastructure: totals.infrastructure ?? 0, modelCalls: model.calls, tokens,
+      elapsedMs: run?.startedAt ? Math.max(0, Date.now() - run.startedAt - this.resumeGaps(id)) : 0,
+    };
+  }
+
+  cleanTestRuns(id: string): { name: string; total: number }[] {
+    return this.db.prepare(`
+      SELECT name, COUNT(*) AS total FROM results
+      WHERE run_id=? AND outcome IN ('passed','failed')
+      GROUP BY name HAVING SUM(outcome='failed')=0 ORDER BY name COLLATE BINARY
+    `).all(id) as { name: string; total: number }[];
   }
 
   progress(id: string): { batches: number; results: number; infrastructure: number } {
