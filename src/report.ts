@@ -80,13 +80,20 @@ function reportTest(ledger: Ledger, id: string, name: string): string[] {
   }
   if (inspect?.flags.includes('model review skipped')) flags.push('model review skipped');
   lines.push(`Flags: ${[...new Set(flags)].join(', ') || 'none'}.`);
-  let plainOutcome: string = outcome;
-  if (outcome === 'ready_for_review') plainOutcome = 'proved; review required';
-  if (outcome === 'fixed_in_test_code') {
-    plainOutcome = 'fixed in test code; check for a hidden bug';
+  const orig = ledger.monitoringBranchStats(id, 'original', name);
+  const rep = ledger.monitoringBranchStats(id, name, name);
+  if (orig.total > 0 || rep.total > 0) {
+    lines.push(`While monitoring: original failed ${orig.failed} of ${orig.total}, repaired ${rep.failed} of ${rep.total}.`);
   }
-  if (outcome === 'fixed_not_published') plainOutcome = 'proved fixed';
-  if (outcome === 'needs_you') plainOutcome = 'needs human attention';
+  let plainOutcome: string = outcome;
+  const failedWhileMonitoring = rep.failed > 0;
+  if (failedWhileMonitoring) {
+    plainOutcome = 'failed again while monitoring, needs human attention';
+  } else if (outcome === 'ready_for_review') plainOutcome = 'proved; review required';
+  else if (outcome === 'fixed_in_test_code') {
+    plainOutcome = 'fixed in test code; check for a hidden bug';
+  } else if (outcome === 'fixed_not_published') plainOutcome = 'proved fixed';
+  else if (outcome === 'needs_you') plainOutcome = 'needs human attention';
   lines.push(`Outcome: ${plainOutcome}.`);
   if (outcome === 'needs_you' || outcome === 'pending') {
     lines.push(`Evidence: ${evidenceFor(phaseFor(phases, 'diagnose'))}`);
@@ -122,17 +129,23 @@ function openingWithModel(
 export async function writeReport(
   ledger: Ledger, id: string, modelOpening?: ReportOpening,
 ): Promise<string> {
-  const run = ledger.getRun(id);
+  try {
+    const run = ledger.getRun(id);
   if (!run) throw new Error(`Unknown run: ${id}`);
   const flakes = ledger.savedFlakes(id);
+  const failedWhileMonitoring = (flakeName: string) =>
+    ledger.monitoringBranchStats(id, flakeName, flakeName).failed > 0;
   const fixed = flakes.filter((flake) => {
     const outcome = ledger.outcome(id, flake.name);
-    return outcome === 'fixed' || outcome === 'fixed_not_published' ||
-      outcome === 'ready_for_review';
+    return !failedWhileMonitoring(flake.name) && (outcome === 'fixed' || outcome === 'fixed_not_published' ||
+      outcome === 'ready_for_review');
   }).length;
   const testOnly = flakes.filter((flake) =>
     ledger.outcome(id, flake.name) === 'fixed_in_test_code').length;
-  const needs = flakes.filter((flake) => ledger.outcome(id, flake.name) === 'needs_you').length;
+  const needs = flakes.filter((flake) => {
+    const outcome = ledger.outcome(id, flake.name);
+    return failedWhileMonitoring(flake.name) || outcome === 'needs_you';
+  }).length;
   const stats = ledger.reportStats(id);
   const fallback = flakes.length === 0 ? 'No flakes were found.' :
     `${fixed} fixed, ${testOnly} fixed in test code, check that no bug is hidden, ` +
@@ -168,6 +181,10 @@ export async function writeReport(
   const path = resolve('runs', `${id}.report.md`);
   await writeFile(path, content);
   return path;
+  } catch (err) {
+    console.error('WRITE REPORT ERROR:', err);
+    throw err;
+  }
 }
 
 

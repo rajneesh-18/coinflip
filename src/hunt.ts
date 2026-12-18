@@ -18,6 +18,8 @@ import { createWorktree, worktreeHead } from './worktrees.js';
 import type { DiagnoseCall } from './detective.js';
 import type { ModelReview } from './skeptic.js';
 import type { ConditionProfile } from './conditions.js';
+import { profileForBatch, seedFor } from './conditions.js';
+import { retryBatch } from './retry.js';
 
 export interface HuntOptions {
   id: string;
@@ -55,6 +57,13 @@ interface PhaseInput {
   slot: number;
   phase: string;
   attempt: number;
+}
+
+function isFinalOutcome(outcome: string): boolean {
+  return [
+    'fixed', 'fixed_not_published', 'fixed_in_test_code',
+    'ready_for_review', 'needs_you',
+  ].includes(outcome);
 }
 
 function phaseTool(
@@ -214,16 +223,17 @@ async function monitorAfterRepair(
   const now = options.now ?? Date.now;
   const wait = options.wait ?? ((milliseconds: number) =>
     new Promise((done) => setTimeout(done, milliseconds)));
+  const delay = (milliseconds: number) => wait(milliseconds);
   const startedAt = options.ledger.reportStats(options.id).startedAt;
   const deadline = startedAt + options.minHours! * 60 * 60 * 1000;
+  const run = options.ledger.getRun(options.id);
+  const requested = run?.conditions ?? ['normal'];
   let batch = 0;
   while (now() < deadline) {
     const branches = [{ label: 'original', target: options.target }];
     for (const flake of options.ledger.savedFlakes(options.id)) {
       const outcome = options.ledger.outcome(options.id, flake.name);
-      if (![
-        'fixed', 'fixed_not_published', 'fixed_in_test_code', 'ready_for_review',
-      ].includes(outcome)) continue;
+      if (!isFinalOutcome(outcome)) continue;
       const inspection = [3, 2, 1].map((attempt) =>
         options.ledger.phase(options.id, flake.name, 'inspect', attempt))
         .find((phase) => phase?.commitId);
@@ -232,23 +242,58 @@ async function monitorAfterRepair(
         testName: flake.name, commitId: inspection.commitId, preserveExisting: true });
       branches.push({ label: flake.name, target: tree.path });
     }
-    for (const branch of branches) {
-      const memory = process.memoryUsage();
-      await log(options.id, `monitoring batch=${batch} branch=${branch.label} ` +
-        `memory_rss_bytes=${memory.rss} memory_heap_used_bytes=${memory.heapUsed}`);
-      const rows: import('./ledger.js').TestResult[][] = [];
-      for (let iteration = 0; iteration < options.batchSize; iteration += 1) {
-        try {
-          rows.push(await options.executor.execute(branch.target, options.id, batch,
-            iteration));
-        } catch (error) {
-          const reason = error instanceof Error ? error.message : String(error);
-          rows.push([{ name: '__infrastructure__', outcome: 'infrastructure', reason }]);
-        }
-      }
-      options.ledger.recordMonitoringBatch(options.id, batch, branch.label, rows);
+
+    const savedCondition = options.ledger.setBatchCondition(
+      options.id, 1000000 + batch,
+      profileForBatch(requested, batch), seedFor(options.id, batch),
+    );
+
+    let batchSuccess = false;
+    let branchResults: { branch: string; rows: import('./ledger.js').TestResult[][] }[] = [];
+
+    try {
+      branchResults = await retryBatch({
+        delay,
+        onRetry: async (attempt) => {
+          await log(options.id, `monitoring batch ${batch} attempt ${attempt} failed entirely due to infrastructure`);
+        },
+        execute: async () => {
+          const results: { branch: string; rows: import('./ledger.js').TestResult[][] }[] = [];
+          for (const branch of branches) {
+            const memory = process.memoryUsage();
+            await log(options.id, `monitoring batch=${batch} branch=${branch.label} ` +
+              `condition=${savedCondition.profile} seed=${savedCondition.seed} ` +
+              `memory_rss_bytes=${memory.rss} memory_heap_used_bytes=${memory.heapUsed}`);
+            const rows: import('./ledger.js').TestResult[][] = [];
+            for (let iteration = 0; iteration < options.batchSize; iteration += 1) {
+              try {
+                rows.push(await options.executor.execute(branch.target, options.id, batch,
+                  iteration, undefined, savedCondition.profile, savedCondition.seed));
+              } catch (error) {
+                const reason = error instanceof Error ? error.message : String(error);
+                await log(options.id, `infrastructure monitoring batch=${batch} branch=${branch.label} iteration=${iteration}: ${reason}`);
+                rows.push([{ name: '__infrastructure__', outcome: 'infrastructure', reason }]);
+              }
+            }
+            results.push({ branch: branch.label, rows });
+          }
+          return results;
+        },
+        allInfrastructure: (results) => results.every((b) => b.rows.every((r) => r.length > 0 && r.every((item) => item.outcome === 'infrastructure'))),
+      });
+      batchSuccess = true;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      await log(options.id, `monitoring batch ${batch} failed due to infrastructure after 5 tries; batch not counted: ${message}`);
     }
-    batch += 1;
+
+    if (batchSuccess) {
+      for (const res of branchResults) {
+        options.ledger.recordMonitoringBatch(options.id, batch, res.branch, res.rows);
+      }
+      batch += 1;
+    }
+
     const existing = options.ledger.savedFlakes(options.id);
     const knownNames = new Set(existing.map((flake) => flake.name));
     const capacity = options.maxFlakes - existing.length;
@@ -276,8 +321,7 @@ async function repairMonitoringFlake(
       await gatePhase(context, flake, attempt, context.sonar);
     }
     const outcome = context.ledger.outcome(context.id, flake.name);
-    if (['fixed', 'fixed_not_published', 'ready_for_review', 'needs_you']
-      .includes(outcome)) return;
+    if (isFinalOutcome(outcome)) return;
   }
   markExhausted(context, flake);
 }

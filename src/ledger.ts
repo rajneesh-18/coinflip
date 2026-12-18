@@ -267,14 +267,26 @@ export class Ledger {
 
   conditionCounts(id: string, testName?: string):
     { name: string; profile: string; failed: number; total: number }[] {
-    return this.db.prepare(`SELECT results.name, batch_conditions.profile,
-      SUM(results.outcome='failed') AS failed, COUNT(*) AS total FROM results
-      JOIN batch_conditions ON batch_conditions.run_id=results.run_id AND
-        batch_conditions.batch_index=results.batch_index
-      WHERE results.run_id=? AND results.outcome IN ('passed','failed')
-      AND (? IS NULL OR results.name=?) GROUP BY results.name, batch_conditions.profile
-      ORDER BY results.name COLLATE BINARY, batch_conditions.profile COLLATE BINARY`)
-      .all(id, testName ?? null, testName ?? null) as
+    return this.db.prepare(`
+      WITH combined AS (
+        SELECT results.name, batch_conditions.profile, results.outcome
+        FROM results
+        JOIN batch_conditions ON batch_conditions.run_id=results.run_id AND
+          batch_conditions.batch_index=results.batch_index
+        WHERE results.run_id=? AND results.outcome IN ('passed','failed')
+        UNION ALL
+        SELECT monitoring_results.name, batch_conditions.profile, monitoring_results.outcome
+        FROM monitoring_results
+        JOIN batch_conditions ON batch_conditions.run_id=monitoring_results.run_id AND
+          batch_conditions.batch_index=(1000000 + monitoring_results.batch_index)
+        WHERE monitoring_results.run_id=? AND monitoring_results.outcome IN ('passed','failed')
+      )
+      SELECT name, profile, SUM(outcome='failed') AS failed, COUNT(*) AS total
+      FROM combined
+      WHERE (? IS NULL OR name=?)
+      GROUP BY name, profile
+      ORDER BY name COLLATE BINARY, profile COLLATE BINARY
+    `).all(id, id, testName ?? null, testName ?? null) as
       { name: string; profile: string; failed: number; total: number }[];
   }
 
@@ -506,6 +518,15 @@ export class Ledger {
     const row = this.db.prepare(`SELECT COUNT(*) AS count FROM monitoring_results
       WHERE run_id=?`).get(id) as { count: number };
     return row.count;
+  }
+
+  monitoringBranchStats(id: string, branch: string, testName: string): { failed: number; total: number } {
+    const row = this.db.prepare(`
+      SELECT SUM(outcome='failed') AS failed, COUNT(*) AS total
+      FROM monitoring_results
+      WHERE run_id=? AND branch=? AND name=? AND outcome IN ('passed','failed')
+    `).get(id, branch, testName) as { failed: number; total: number } | undefined;
+    return { failed: row?.failed ?? 0, total: row?.total ?? 0 };
   }
 
   recordActivity(id: string, at = Date.now()): void {
