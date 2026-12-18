@@ -10,6 +10,7 @@ import { requireProgram } from './program-path.js';
 const git = requireProgram('git');
 import { runHunt } from './hunt.js';
 import type { Executor } from './executor.js';
+import type { PublisherDriver } from './phase-common.js';
 
 interface Fixture {
   directory: string;
@@ -78,6 +79,9 @@ function options(value: Fixture, testExecutor: Executor, overrides: {
   connectionDelay?: (milliseconds: number) => Promise<void>;
   diagnoseCall?: (model: string, prompt: string, key: string, signal?: AbortSignal) =>
     Promise<string>;
+  publisher?: PublisherDriver;
+  sonar?: { fetcher?: typeof fetch; now?: () => number;
+    wait?: (milliseconds: number) => Promise<void> };
 } = {}) {
   process.env.GEMINI_API_KEY = 'test-key';
   return {
@@ -96,6 +100,8 @@ function options(value: Fixture, testExecutor: Executor, overrides: {
     })),
     beforePhase: overrides.beforePhase,
     connectionDelay: overrides.connectionDelay,
+    ...(overrides.publisher ? { publish: 'owner/repo', sonarProject: 'owner_project',
+      publisher: overrides.publisher, sonar: overrides.sonar } : {}),
   };
 }
 
@@ -114,7 +120,7 @@ test('hunt fixes a flake on its first attempt and commits only the fix', async (
     '--show-current'], { encoding: 'utf8' }).trim();
   try {
     await run(value, executor(['bug.test.js :: flaky']));
-    assert.equal(value.ledger.outcome(value.id, 'bug.test.js :: flaky'), 'fixed',
+    assert.equal(value.ledger.outcome(value.id, 'bug.test.js :: flaky'), 'fixed_not_published',
       JSON.stringify({ phases: value.ledger.phases(value.id),
         proofs: value.ledger.proofResults(value.id, 'bug.test.js :: flaky', 1) }));
     assert.deepEqual(value.ledger.phases(value.id).map((phase) => phase.phase), [
@@ -158,7 +164,7 @@ test('rejected fix is retried with saved feedback, then proven', async () => {
         return { status: 'finished', output: '', changed: true, sessionId: 'fake' };
       },
     });
-    assert.equal(value.ledger.outcome(value.id, 'bug.test.js :: flaky'), 'fixed',
+    assert.equal(value.ledger.outcome(value.id, 'bug.test.js :: flaky'), 'fixed_not_published',
       JSON.stringify({ phases: value.ledger.phases(value.id),
         proofs: value.ledger.proofResults(value.id, 'bug.test.js :: flaky', 1) }));
     assert.match(briefs[1] ?? '', /skipped, todo, or only test/);
@@ -193,7 +199,7 @@ test('proof can fail once and the next attempt can pass', async () => {
         return { status: 'finished', output: '', changed: true, sessionId: 'fake' };
       },
     });
-    assert.equal(value.ledger.outcome(value.id, 'bug.test.js :: flaky'), 'fixed');
+    assert.equal(value.ledger.outcome(value.id, 'bug.test.js :: flaky'), 'fixed_not_published');
     assert.equal(value.ledger.phase(value.id, 'bug.test.js :: flaky', 'prove', 1)?.state,
       'failed');
     assert.equal(value.ledger.phase(value.id, 'bug.test.js :: flaky', 'prove', 2)?.state,
@@ -235,7 +241,7 @@ test('lost worker connections retry the same attempt with injectable backoff', a
     assert.deepEqual(delays, [60_000]);
     assert.equal(value.ledger.phase(value.id, 'bug.test.js :: flaky', 'fix', 1)?.state,
       'completed');
-    assert.equal(value.ledger.outcome(value.id, 'bug.test.js :: flaky'), 'fixed');
+    assert.equal(value.ledger.outcome(value.id, 'bug.test.js :: flaky'), 'fixed_not_published');
   } finally {
     if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = oldKey;
@@ -309,7 +315,7 @@ test('a thrown fixer is retried without repeating completed diagnosis', async ()
     await runHunt({ ...settings, resume: true });
     assert.equal(diagnosisCalls, 1);
     assert.equal(fixerCalls, 2);
-    assert.equal(value.ledger.outcome(value.id, 'bug.test.js :: flaky'), 'fixed');
+    assert.equal(value.ledger.outcome(value.id, 'bug.test.js :: flaky'), 'fixed_not_published');
   } finally {
     if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = oldKey;
@@ -336,7 +342,7 @@ test('each interrupted phase resumes without repeating completed phases', async 
       try {
         await assert.rejects(runHunt(settings), new RegExp(`interrupt ${interrupted}`));
         await runHunt({ ...settings, resume: true });
-        assert.equal(value.ledger.outcome(value.id, 'bug.test.js :: flaky'), 'fixed');
+        assert.equal(value.ledger.outcome(value.id, 'bug.test.js :: flaky'), 'fixed_not_published');
         assert.equal(calls.get('diagnose'), interrupted === 'diagnose' ? 2 : 1);
         assert.equal(calls.get('fix'), interrupted === 'diagnose' ? 1 :
           interrupted === 'fix' ? 2 : 1);
@@ -421,10 +427,206 @@ test('usage limit interrupts and resumes the same attempt', async () => {
     assert.equal(value.ledger.phase(value.id, 'bug.test.js :: flaky', 'fix', 1)?.state,
       'interrupted');
     await runHunt({ ...settings, resume: true });
-    assert.equal(value.ledger.outcome(value.id, 'bug.test.js :: flaky'), 'fixed',
+    assert.equal(value.ledger.outcome(value.id, 'bug.test.js :: flaky'), 'fixed_not_published',
       JSON.stringify({ phases: value.ledger.phases(value.id),
         proofs: value.ledger.proofResults(value.id, 'bug.test.js :: flaky', 1) }));
     assert.equal(value.ledger.phases(value.id).filter((phase) => phase.phase === 'fix').length, 1);
+  } finally {
+    if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = oldKey;
+    await cleanup(value);
+  }
+});
+
+test('Sonar failure continues on the fix commit and reuses the pull request', async () => {
+  const value = await fixture(['bug.test.js :: @reviewer **inject**']);
+  const oldKey = process.env.GEMINI_API_KEY;
+  const createBodies: string[] = [];
+  const events: string[] = [];
+  let activePullRequest = false;
+  let gateCalls = 0;
+  const publisher: PublisherDriver = {
+    originMatches: () => true,
+    defaultBranch: () => 'main',
+    findPullRequest: () => activePullRequest ? { number: 7, url: 'https://example.invalid/7' }
+      : undefined,
+    push: (_target, branch) => { events.push(`push:${branch}`); },
+    createPullRequest: ({ body }) => {
+      activePullRequest = true;
+      createBodies.push(body);
+      return { number: 7, url: 'https://example.invalid/7' };
+    },
+    hasComment: (_target, _repo, _number, marker) => events.includes(marker),
+    comment: (_target, _repo, _number, body) => { events.push(body); },
+  };
+  try {
+    const flakeName = 'bug.test.js :: @reviewer **inject**';
+    const settings = options(value, executor([flakeName]), {
+      publisher,
+      sonar: {
+        wait: async () => undefined,
+        fetcher: async (input) => {
+          const url = String(input);
+          if (url.includes('project_pull_requests/list')) {
+            const first = value.ledger.phase(value.id, flakeName, 'publish', 1);
+            const second = value.ledger.phase(value.id, flakeName, 'publish', 2);
+            return new Response(JSON.stringify({ pullRequests: [{ key: '7', analysisDate: 'now',
+              revision: second?.commitId ?? first?.commitId }] }));
+          }
+          if (url.includes('qualitygates/project_status')) {
+            gateCalls += 1;
+            return new Response(JSON.stringify({ projectStatus: {
+              status: gateCalls === 1 ? 'ERROR' : 'OK', conditions: [{ metricKey: 'bugs' }],
+            } }));
+          }
+          return new Response(JSON.stringify({ issues: [{ rule: 'S8786',
+            component: 'src/a.ts', line: 4, message: 'unsafe **message** @mention' }] }));
+        },
+      },
+    });
+    await runHunt(settings);
+    assert.equal(value.ledger.outcome(value.id, flakeName), 'ready_for_review');
+    assert.equal(value.ledger.phase(value.id, flakeName, 'gate', 1)?.state, 'failed');
+    assert.equal(value.ledger.phase(value.id, flakeName, 'gate', 2)?.state, 'completed');
+    assert.equal(createBodies.length, 1);
+    assert.equal(events.filter((event) => event.startsWith('push:')).length, 2);
+    assert.equal(createBodies[0]?.includes('@reviewer'), false);
+    assert.equal(createBodies[0]?.includes('**inject**'), false);
+    assert.equal(createBodies[0]?.includes('Coinflip never merges'), true);
+    const passedComments = events.filter((event) =>
+      event.includes('SonarQube quality gate passed'));
+    assert.equal(passedComments.length, 1);
+  } finally {
+    if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = oldKey;
+    await cleanup(value);
+  }
+});
+
+test('three Sonar gate failures end in needs_you and comment without closing the PR', async () => {
+  const value = await fixture();
+  const oldKey = process.env.GEMINI_API_KEY;
+  let comments = 0;
+  let created = 0;
+  const publisher: PublisherDriver = {
+    originMatches: () => true,
+    defaultBranch: () => 'main',
+    findPullRequest: () => created ? { number: 8, url: 'https://example.invalid/8' } : undefined,
+    push: () => undefined,
+    createPullRequest: () => {
+      created += 1;
+      return { number: 8, url: 'https://example.invalid/8' };
+    },
+    hasComment: () => false,
+    comment: (_target, _repository, _number, body) => {
+      comments += 1;
+      assert.match(body, /status ERROR after 3 attempt/);
+      assert.match(body, /S9999/);
+      assert.doesNotMatch(body, /\*\*inject\*\*/);
+      assert.doesNotMatch(body, /@reviewer/);
+    },
+  };
+  try {
+    const settings = options(value, executor(['bug.test.js :: flaky']), {
+      publisher,
+      sonar: {
+        wait: async () => undefined,
+        fetcher: async (input) => {
+          const url = String(input);
+          if (url.includes('project_pull_requests/list')) {
+            const phases = value.ledger.phases(value.id).filter((phase) =>
+              phase.phase === 'publish');
+            const current = phases.at(-1);
+            return new Response(JSON.stringify({ pullRequests: [{ key: '8', analysisDate: 'now',
+              revision: current?.commitId }] }));
+          }
+          if (url.includes('qualitygates/project_status')) {
+            return new Response(JSON.stringify({ projectStatus: { status: 'ERROR',
+              conditions: [{ metricKey: 'bugs', status: 'ERROR' }] } }));
+          }
+          return new Response(JSON.stringify({ issues: [{ rule: 'S9999',
+            component: 'src/bad.ts', line: 2, message: '**inject** @reviewer' }] }));
+        },
+      },
+    });
+    await runHunt(settings);
+    assert.equal(value.ledger.outcome(value.id, 'bug.test.js :: flaky'), 'needs_you');
+    assert.equal(value.ledger.phases(value.id).filter((phase) => phase.phase === 'gate').length, 3);
+    assert.equal(created, 1);
+    assert.equal(comments, 1);
+  } finally {
+    if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = oldKey;
+    await cleanup(value);
+  }
+});
+
+test('an unknown Sonar gate is terminal and never logs the token', async () => {
+  const value = await fixture();
+  const oldKey = process.env.GEMINI_API_KEY;
+  const oldSonarToken = process.env.SONAR_TOKEN;
+  process.env.SONAR_TOKEN = 'secret-sonar-token';
+  let clock = 0;
+  let diagnoses = 0;
+  const comments: string[] = [];
+  const publisher: PublisherDriver = {
+    originMatches: () => true,
+    defaultBranch: () => 'main',
+    findPullRequest: () => ({ number: 11, url: 'https://example.invalid/11' }),
+    push: () => undefined,
+    createPullRequest: () => ({ number: 11, url: 'https://example.invalid/11' }),
+    hasComment: () => false,
+    comment: (_target, _repository, _number, body) => { comments.push(body); },
+  };
+  try {
+    const settings = options(value, executor(['bug.test.js :: flaky']), {
+      publisher,
+      diagnoseCall: async () => {
+        diagnoses += 1;
+        return JSON.stringify({ cause: 'timing', evidence: [], suggestedFix: 'stable',
+          category: 'race' });
+      },
+      sonar: {
+        now: () => clock,
+        wait: async (milliseconds) => { clock += milliseconds; },
+        fetcher: async () => new Response(JSON.stringify({ pullRequests: [] })),
+      },
+    });
+    await runHunt(settings);
+    assert.equal(value.ledger.outcome(value.id, 'bug.test.js :: flaky'), 'needs_you');
+    assert.equal(value.ledger.phase(value.id, 'bug.test.js :: flaky', 'gate', 1)?.verdict
+      .includes('"status":"UNKNOWN"'), true);
+    assert.equal(diagnoses, 1);
+    assert.match(comments[0] ?? '', /status UNKNOWN/);
+    const log = await readFile(join(value.directory, 'runs', `${value.id}.log`), 'utf8');
+    assert.equal(log.includes('secret-sonar-token'), false);
+  } finally {
+    if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = oldKey;
+    if (oldSonarToken === undefined) delete process.env.SONAR_TOKEN;
+    else process.env.SONAR_TOKEN = oldSonarToken;
+    await cleanup(value);
+  }
+});
+
+test('publisher refuses mismatched origin before push or pull request creation', async () => {
+  const value = await fixture();
+  const oldKey = process.env.GEMINI_API_KEY;
+  let pushes = 0;
+  const publisher: PublisherDriver = {
+    originMatches: () => false,
+    defaultBranch: () => 'main',
+    findPullRequest: () => undefined,
+    push: () => { pushes += 1; },
+    createPullRequest: () => { throw new Error('should not create a pull request'); },
+    hasComment: () => false,
+    comment: () => undefined,
+  };
+  try {
+    await assert.rejects(runHunt(options(value, executor(['bug.test.js :: flaky']), {
+      publisher, sonar: { fetcher: async () => new Response('{}') },
+    })), /origin does not match/);
+    assert.equal(pushes, 0);
   } finally {
     if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = oldKey;

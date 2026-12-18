@@ -19,13 +19,18 @@ export async function fixPhase(
       context.ledger.phase(context.id, flake.name, 'inspect', attempt - 1) ??
       context.ledger.phase(context.id, flake.name, 'fix', attempt - 1)
     : undefined;
-  if (attempt > 1 && (!previous || !['rejected', 'failed'].includes(previous.state))) return;
+  const previousGate = attempt > 1
+    ? context.ledger.phase(context.id, flake.name, 'gate', attempt - 1) : undefined;
+  const gateFailed = previousGate?.state === 'failed' &&
+    previousGate.verdict.includes('"status":"ERROR"');
+  const retrySource = gateFailed ? previousGate : previous;
+  if (attempt > 1 && (!retrySource || !['rejected', 'failed'].includes(retrySource.state))) return;
   const started = Date.now();
   const phase = record(flake, 'fix', attempt);
   context.ledger.setPhase(context.id, phase);
   try {
     await context.beforePhase?.('fix', flake, attempt);
-    const base = context.ledger.getRun(context.id)?.commitId;
+    const base = previousGate?.commitId ?? context.ledger.getRun(context.id)?.commitId;
     if (!base) throw new Error(`Run ${context.id} has no recorded commit`);
     const tree = createWorktree({ target: context.target, runId: context.id,
       testName: flake.name, commitId: base });
@@ -34,7 +39,8 @@ export async function fixPhase(
       diagnosis: { cause: string; evidence: string[]; suggestedFix: string };
     };
     const previousReason = attempt > 1
-      ? previous?.verdict.split('\nPrevious diff:\n')[0] ?? '' : '';
+      ? (gateFailed ? previousGate?.verdict : previous?.verdict)
+        ?.split('\nPrevious diff:\n')[0] ?? '' : '';
     const previousProof = attempt > 1
       ? context.ledger.proofResults(context.id, flake.name, attempt - 1) : [];
     const failedProof = previousProof.filter((item) => item.outcome === 'failed');

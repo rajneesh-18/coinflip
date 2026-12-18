@@ -205,6 +205,7 @@ test('CLI saves image and repeatable node/test-file options for resume', async (
         kind: 'run', maxFlakes: 3, proveRuns: 300, image: 'node:test-image',
         nodeArgs: ['--import=./helper.js', '--conditions=development'],
         testFiles: ['a.test.js', 'b.test.js'], iterationTimeout: 47.5, cpus: 2.25,
+        publish: '', sonarProject: '',
       });
     } finally {
       ledger.close();

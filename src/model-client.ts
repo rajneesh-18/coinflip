@@ -96,8 +96,14 @@ export async function callModel(
 }
 
 export function parseModelJson(text: string): unknown {
-  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  return JSON.parse((fenced?.[1] ?? text).trim());
+  const opening = text.indexOf('```');
+  if (opening < 0) return JSON.parse(text.trim());
+  const afterFence = text.slice(opening + 3);
+  const closing = afterFence.indexOf('```');
+  if (closing < 0) return JSON.parse(text.trim());
+  let body = afterFence.slice(0, closing);
+  if (body.startsWith('json')) body = body.slice(4);
+  return JSON.parse(body.trim());
 }
 
 export function redactKey(value: string, key: string): string {

@@ -6,7 +6,8 @@ export type Outcome = 'passed' | 'failed' | 'skipped' | 'infrastructure';
 export interface TestResult { name: string; outcome: Outcome; reason?: string }
 export type PhaseState =
   | 'pending' | 'running' | 'completed' | 'rejected' | 'failed' | 'interrupted';
-export type HuntOutcome = 'fixed' | 'needs_you' | 'pending';
+export type HuntOutcome =
+  | 'fixed' | 'fixed_not_published' | 'ready_for_review' | 'needs_you' | 'pending';
 export interface PhaseRecord {
   testName: string;
   phase: string;
@@ -39,6 +40,8 @@ export interface RunRecord {
   testFiles: string[];
   iterationTimeout: number;
   cpus: number;
+  publish?: string;
+  sonarProject?: string;
 }
 
 export class Ledger {
@@ -56,7 +59,8 @@ export class Ledger {
         prove_runs INTEGER NOT NULL DEFAULT 300,
         image TEXT NOT NULL DEFAULT 'node:22-alpine',
         node_args TEXT NOT NULL DEFAULT '[]', test_files TEXT NOT NULL DEFAULT '[]',
-        iteration_timeout REAL NOT NULL DEFAULT 120, cpus REAL NOT NULL DEFAULT 1
+        iteration_timeout REAL NOT NULL DEFAULT 120, cpus REAL NOT NULL DEFAULT 1,
+        publish TEXT NOT NULL DEFAULT '', sonar_project TEXT NOT NULL DEFAULT ''
       );
       CREATE TABLE IF NOT EXISTS batches (
         run_id TEXT NOT NULL, batch_index INTEGER NOT NULL, PRIMARY KEY(run_id, batch_index)
@@ -112,6 +116,8 @@ export class Ledger {
     this.ensureColumn('runs', 'test_files', "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn('runs', 'iteration_timeout', 'REAL NOT NULL DEFAULT 120');
     this.ensureColumn('runs', 'cpus', 'REAL NOT NULL DEFAULT 1');
+    this.ensureColumn('runs', 'publish', "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn('runs', 'sonar_project', "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn('results', 'reason', 'TEXT');
     this.ensureColumn('phases', 'final_text', "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn('phases', 'token_usage', "TEXT NOT NULL DEFAULT ''");
@@ -167,18 +173,18 @@ export class Ledger {
     options: {
       kind?: 'run' | 'hunt'; maxFlakes?: number; proveRuns?: number;
       image?: string; nodeArgs?: string[]; testFiles?: string[];
-      iterationTimeout?: number; cpus?: number;
+      iterationTimeout?: number; cpus?: number; publish?: string; sonarProject?: string;
     } = {},
   ): void {
     this.db.prepare(`
       INSERT INTO runs(id,target,commit_id,dirty,batches,batch_size,kind,max_flakes,prove_runs,
-        image,node_args,test_files,iteration_timeout,cpus)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        image,node_args,test_files,iteration_timeout,cpus,publish,sonar_project)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     `).run(id, target, commitId, Number(dirty), batches, size,
       options.kind ?? 'run', options.maxFlakes ?? 3, options.proveRuns ?? 300,
       options.image ?? 'node:22-alpine', JSON.stringify(options.nodeArgs ?? []),
       JSON.stringify(options.testFiles ?? []), options.iterationTimeout ?? 120,
-      options.cpus ?? 1);
+      options.cpus ?? 1, options.publish ?? '', options.sonarProject ?? '');
   }
 
   getRun(id: string): RunRecord | undefined {
@@ -186,7 +192,7 @@ export class Ledger {
       SELECT id, target, commit_id AS commitId, dirty, batches, batch_size AS batchSize,
         kind, max_flakes AS maxFlakes, prove_runs AS proveRuns, image,
         node_args AS nodeArgs, test_files AS testFiles,
-        iteration_timeout AS iterationTimeout, cpus
+        iteration_timeout AS iterationTimeout, cpus, publish, sonar_project AS sonarProject
       FROM runs WHERE id=?
     `).get(id) as (Omit<RunRecord, 'dirty' | 'nodeArgs' | 'testFiles'> & {
       dirty: number; nodeArgs: string; testFiles: string;

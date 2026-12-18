@@ -21,6 +21,10 @@ export async function diagnosePhase(
       ? context.ledger.phase(context.id, flake.name, 'inspect', attempt - 1) : undefined;
     const previousReview = previousInspect?.verdict
       ? [`Previous review: ${previousInspect.verdict}`] : [];
+    const previousGate = attempt > 1
+      ? context.ledger.phase(context.id, flake.name, 'gate', attempt - 1) : undefined;
+    const gateFeedback = previousGate?.verdict
+      ? [`Previous SonarQube gate: ${previousGate.verdict}`] : [];
     const oldDiff = previousDiff(context, previousInspect?.commitId);
     const input = {
       testIdentity: flake.name,
@@ -30,6 +34,7 @@ export async function diagnosePhase(
         ...context.ledger.failures(context.id, flake.name),
         ...priorFailures.map((item) => item.reason ?? 'test failed'),
         ...previousReview,
+        ...gateFeedback,
         ...(oldDiff ? [`Previous diff:\n${oldDiff}`] : []),
       ].slice(-20),
       testSource: source,

@@ -12,6 +12,16 @@ function argument(args: string[], key: string, fallback = ''): string {
   return index < 0 ? fallback : args[index + 1] ?? fallback;
 }
 
+function strictOption(args: string[], key: string): string {
+  const indexes = args.flatMap((value, index) => value === key ? [index] : []);
+  if (indexes.length > 1) throw new Error(`${key} may be given only once`);
+  const index = indexes[0];
+  if (index === undefined) return '';
+  const value = args[index + 1];
+  if (!value || value.startsWith('--')) throw new Error(`${key} requires a value`);
+  return value;
+}
+
 function repeatedArguments(args: string[], key: string): string[] {
   const values: string[] = [];
   for (let index = 0; index < args.length; index += 1) {
@@ -77,12 +87,29 @@ async function main(): Promise<void> {
       const cpus = positiveNumber(argument(args, '--cpus', '1'), '--cpus');
       const nodeArgs = repeatedArguments(args, '--node-arg');
       const testFiles = repeatedArguments(args, '--test-file');
+      const publish = strictOption(args, '--publish');
+      const sonarProject = strictOption(args, '--sonar-project');
+      if (Boolean(publish) !== Boolean(sonarProject)) {
+        throw new Error('--publish and --sonar-project must be given together');
+      }
+      const [owner, repository, ...extra] = publish.split('/');
+      const validOwner = (part: string | undefined) =>
+        Boolean(part && /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/.test(part));
+      const validRepository = (part: string | undefined) =>
+        Boolean(part && /^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,98}[A-Za-z0-9])?$/.test(part));
+      if (publish && (!validOwner(owner) || !validRepository(repository) ||
+        extra.length > 0)) {
+        throw new Error('--publish must be owner/repo');
+      }
+      if (sonarProject && !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,399}$/.test(sonarProject)) {
+        throw new Error('--sonar-project has an invalid key');
+      }
       validateTestFiles(target, testFiles);
       if (ledger.getRun(id)) throw new Error(`Run ${id} already exists; use resume`);
       await log(id, 'hunt start');
       await runHunt({
         id, target, batches, batchSize, maxFlakes, proveRuns, image, nodeArgs, testFiles,
-        iterationTimeout, cpus, ledger,
+        iterationTimeout, cpus, ledger, publish, sonarProject,
         executor: makeExecutor({ image, nodeArgs, testFiles, iterationTimeout, cpus }),
       });
     } else if (command === 'run') {
@@ -121,7 +148,8 @@ async function main(): Promise<void> {
           proveRuns: run.proveRuns, image: run.image,
           nodeArgs: run.nodeArgs, testFiles: run.testFiles,
           iterationTimeout: run.iterationTimeout, cpus: run.cpus,
-          ledger, executor, resume: true,
+          ledger, executor, resume: true, publish: run.publish,
+          sonarProject: run.sonarProject,
         });
       } else {
         await runBatches({

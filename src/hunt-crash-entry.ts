@@ -1,10 +1,11 @@
-import { appendFileSync, existsSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { Ledger } from './ledger.js';
 import { runHunt } from './hunt.js';
 import type { Executor } from './executor.js';
+import type { PublisherDriver } from './phase-common.js';
 import { processStartTime, writeWorkerRecord } from './worker-process.js';
 
 const [id, crashAt, recordPath] = process.argv.slice(2);
@@ -39,9 +40,40 @@ async function main(): Promise<void> {
   const target = resolve('package');
   const resuming = existsSync('resume.flag');
   const ledger = new Ledger(resolve('.coinflip', 'ledger.sqlite'));
+  const publishing = crashAt === 'publish' || crashAt === 'gate';
+  const publisher: PublisherDriver = {
+    originMatches: () => true,
+    defaultBranch: () => 'main',
+    findPullRequest: () => readFileSync(recordPath, 'utf8').includes('pr-created')
+      ? { number: 9, url: 'https://example.invalid/9' } : undefined,
+    push: (_target, branch) => event(`push-${branch}`),
+    createPullRequest: () => {
+      event('pr-created');
+      if (crashAt === 'publish' && !resuming) process.kill(process.pid, 'SIGKILL');
+      return { number: 9, url: 'https://example.invalid/9' };
+    },
+    hasComment: (_target, _repo, _number, marker) =>
+      readFileSync(recordPath, 'utf8').includes(marker),
+    comment: (_target, _repo, _number, body) => {
+      event(body);
+      if (crashAt === 'gate' && !resuming) process.kill(process.pid, 'SIGKILL');
+    },
+  };
   const options = {
     id, target, batches: 1, batchSize: 2, maxFlakes: 1, proveRuns: 3, ledger, executor,
-    resume: resuming,
+    resume: resuming, ...(publishing ? { publish: 'owner/repo', sonarProject: 'owner_project',
+      publisher, sonar: { fetcher: async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.includes('project_pull_requests/list')) {
+          const commit = ledger.phase(id, 'bug.test.js :: flaky', 'publish', 1)?.commitId;
+          return new Response(JSON.stringify({ pullRequests: [{ key: '9', analysisDate: 'now',
+            revision: commit }] }));
+        }
+        if (url.includes('qualitygates/project_status')) {
+          return new Response(JSON.stringify({ projectStatus: { status: 'OK', conditions: [] } }));
+        }
+        return new Response(JSON.stringify({ issues: [] }));
+      } } } : {}),
     diagnoseCall: async () => {
       event('diagnose-call');
       if (crashAt === 'diagnose' && !resuming) await waitForever();

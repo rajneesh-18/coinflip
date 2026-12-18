@@ -154,6 +154,8 @@ export async function runBatches(options: {
   testFiles?: string[];
   iterationTimeout?: number;
   cpus?: number;
+  publish?: string;
+  sonarProject?: string;
 }): Promise<void> {
   const { id, target, batches, batchSize, ledger, executor } = options;
   const revision = getTargetRevision(target);
@@ -162,6 +164,7 @@ export async function runBatches(options: {
       kind: options.runKind, maxFlakes: options.maxFlakes, proveRuns: options.proveRuns,
       image: options.image, nodeArgs: options.nodeArgs, testFiles: options.testFiles,
       iterationTimeout: options.iterationTimeout, cpus: options.cpus,
+      publish: options.publish, sonarProject: options.sonarProject,
     });
   }
   const run = ledger.getRun(id);

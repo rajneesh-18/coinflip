@@ -6,7 +6,15 @@ import { createWorktree, resetWorktree, targetRelativePath } from './worktrees.j
 export async function provePhase(
   context: HuntPhaseContext, flake: HuntFlake, attempt: number,
 ): Promise<void> {
-  if (terminal(context, flake, 'prove', attempt)) return;
+  const saved = terminal(context, flake, 'prove', attempt);
+  if (saved) {
+    if (saved.state === 'completed') {
+      const published = Boolean(context.ledger.getRun(context.id)?.publish);
+      context.ledger.setOutcome(context.id, flake.name,
+        published ? 'pending' : 'fixed_not_published');
+    }
+    return;
+  }
   const inspection = context.ledger.phase(context.id, flake.name, 'inspect', attempt);
   if (!inspection || inspection.state !== 'completed' || !inspection.commitId) return;
   const started = Date.now();
@@ -31,11 +39,14 @@ export async function provePhase(
       originalFlakes,
     });
     phase.state = result.passed ? 'completed' : 'failed';
+    phase.commitId = inspection.commitId;
     phase.beforeCount = result.beforeCount;
     phase.afterCount = result.afterCount;
     phase.verdict = result.reason;
     await save(context, phase, started);
-    context.ledger.setOutcome(context.id, flake.name, result.passed ? 'fixed' : 'pending');
+    const published = Boolean(context.ledger.getRun(context.id)?.publish);
+    context.ledger.setOutcome(context.id, flake.name,
+      result.passed ? (published ? 'pending' : 'fixed_not_published') : 'pending');
   } catch (error) {
     phase.state = 'running';
     phase.verdict = error instanceof Error ? error.message : String(error);

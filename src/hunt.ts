@@ -9,7 +9,8 @@ import { runBatches } from './runner.js';
 import { log } from './log.js';
 import { stopRecordedWorker, workerRecordPath } from './worker-process.js';
 import {
-  diagnosePhase, fixPhase, inspectPhase, markExhausted,
+  diagnosePhase, fixPhase, inspectPhase, markExhausted, publishPhase, gatePhase,
+  addGateFailureComment,
   provePhase, type HuntFlake, type HuntPhaseContext,
 } from './phases.js';
 import { createWorktree, worktreeHead } from './worktrees.js';
@@ -36,6 +37,10 @@ export interface HuntOptions {
   modelReview?: ModelReview;
   beforePhase?: HuntPhaseContext['beforePhase'];
   connectionDelay?: HuntPhaseContext['connectionDelay'];
+  publish?: string;
+  sonarProject?: string;
+  publisher?: HuntPhaseContext['publisher'];
+  sonar?: HuntPhaseContext['sonar'];
 }
 
 interface PhaseInput {
@@ -60,13 +65,20 @@ function phaseTool(
     annotations: { idempotent: true },
     execute: async ({ slot, phase, attempt }) => {
       const flake = flakes[slot];
-      if (!flake || context.ledger.outcome(context.id, flake.name) === 'fixed') {
+      if (!flake || ['fixed', 'fixed_not_published', 'ready_for_review', 'needs_you']
+        .includes(context.ledger.outcome(context.id, flake.name))) {
         return { done: true };
       }
       if (phase === 'diagnose') await diagnosePhase(context, flake, attempt);
       if (phase === 'fix') await fixPhase(context, flake, attempt);
       if (phase === 'inspect') await inspectPhase(context, flake, attempt);
       if (phase === 'prove') await provePhase(context, flake, attempt);
+      if (phase === 'publish' && context.publishEnabled) {
+        await publishPhase(context, flake, attempt);
+      }
+      if (phase === 'gate' && context.publishEnabled) {
+        await gatePhase(context, flake, attempt, context.sonar);
+      }
       return { done: true };
     },
   };
@@ -79,7 +91,7 @@ function huntWorkflow(maxFlakes: number, tool: ToolDefinition) {
       steps.push(toolStep(`hunt-${slot}-diagnose-${attempt}`, tool, {
         arguments: { slot, phase: 'diagnose', attempt },
       }));
-      for (const phase of ['fix', 'inspect', 'prove']) {
+      for (const phase of ['fix', 'inspect', 'prove', 'publish', 'gate']) {
         steps.push(toolStep(`hunt-${slot}-${phase}-${attempt}`, tool, {
           arguments: { slot, phase, attempt },
         }));
@@ -121,6 +133,7 @@ export async function runHunt(options: HuntOptions): Promise<void> {
       runKind: 'hunt', maxFlakes: options.maxFlakes, proveRuns: options.proveRuns,
       image: options.image, nodeArgs: options.nodeArgs, testFiles: options.testFiles,
       iterationTimeout: options.iterationTimeout, cpus: options.cpus,
+      publish: options.publish, sonarProject: options.sonarProject,
     });
   } else {
     await runBatches({
@@ -147,21 +160,34 @@ export async function runHunt(options: HuntOptions): Promise<void> {
     ...(options.modelReview ? { modelReview: options.modelReview } : {}),
     ...(options.beforePhase ? { beforePhase: options.beforePhase } : {}),
     ...(options.connectionDelay ? { connectionDelay: options.connectionDelay } : {}),
+    publishEnabled: Boolean(options.publish),
+    ...(options.publisher ? { publisher: options.publisher } : {}),
+    ...(options.sonar ? { sonar: options.sonar } : {}),
   };
   const tool = phaseTool(context, flakes);
   const workflow = huntWorkflow(options.maxFlakes, tool);
-  const steps = options.maxFlakes * 13;
+  const steps = options.maxFlakes * 18;
   await runCheckpointedWorkflow({
     id: options.id, checkpointPath: resolve('.coinflip', `${options.id}.hunt.checkpoint`),
     steps, tools: [tool], workflow: workflow.workflow, resume: Boolean(options.resume),
     restartOnResumeFailure: true,
   });
   for (const flake of flakes) {
-    if (options.ledger.outcome(options.id, flake.name) === 'fixed') continue;
-    const final = options.ledger.phase(options.id, flake.name, 'prove', 3) ??
+    const outcome = options.ledger.outcome(options.id, flake.name);
+    if (['fixed', 'fixed_not_published', 'ready_for_review'].includes(outcome)) continue;
+    const final = options.ledger.phase(options.id, flake.name, 'gate', 3) ??
+      options.ledger.phase(options.id, flake.name, 'prove', 3) ??
       options.ledger.phase(options.id, flake.name, 'inspect', 3) ??
       options.ledger.phase(options.id, flake.name, 'fix', 3);
     if (final && ['failed', 'rejected'].includes(final.state)) markExhausted(context, flake);
+    if (options.publish && options.ledger.outcome(options.id, flake.name) === 'needs_you') {
+      const gate = [3, 2, 1].map((attempt) => ({
+        attempt, phase: options.ledger.phase(options.id, flake.name, 'gate', attempt),
+      })).find((item) => item.phase?.state === 'failed');
+      if (gate?.phase) {
+        addGateFailureComment(context, flake, gate.attempt, gate.phase.verdict);
+      }
+    }
   }
   await log(options.id, 'hunt finish');
 }

@@ -15,6 +15,19 @@ import { createWorktree } from './worktrees.js';
 
 export interface HuntFlake { name: string; failed: number; total: number }
 
+export interface PullRequestInfo { number: number; url: string }
+export interface PublisherDriver {
+  originMatches(target: string, repository: string): boolean;
+  defaultBranch(target: string, repository: string): string;
+  findPullRequest(target: string, repository: string, branch: string): PullRequestInfo | undefined;
+  push(target: string, branch: string): void;
+  createPullRequest(input: {
+    target: string; repository: string; branch: string; base: string; title: string; body: string;
+  }): PullRequestInfo;
+  hasComment(target: string, repository: string, number: number, marker: string): boolean;
+  comment(target: string, repository: string, number: number, body: string): void;
+}
+
 export interface HuntPhaseContext {
   id: string;
   target: string;
@@ -29,6 +42,12 @@ export interface HuntPhaseContext {
   modelReview?: ModelReview;
   beforePhase?: (name: string, flake: HuntFlake, attempt: number) => Promise<void>;
   connectionDelay?: (milliseconds: number) => Promise<void>;
+  publishEnabled?: boolean;
+  publisher?: PublisherDriver;
+  sonar?: {
+    fetcher?: typeof fetch; now?: () => number;
+    wait?: (milliseconds: number) => Promise<void>;
+  };
 }
 
 export function record(flake: HuntFlake, name: string, attempt: number): PhaseRecord {

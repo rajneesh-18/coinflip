@@ -51,7 +51,8 @@ async function runCrash(phase: string): Promise<void> {
   try {
     const trigger = phase === 'diagnose' ? 'diagnose-call' :
       phase === 'fix' ? 'worker-' :
-      phase === 'inspect' ? 'inspect-call' : 'proof-waiting';
+      phase === 'inspect' ? 'inspect-call' : phase === 'prove' ? 'proof-waiting' :
+      phase === 'publish' ? 'pr-created' : '<!-- coinflip:';
     const text = await until(record, (contents) => contents.includes(trigger));
     if (phase === 'fix') {
       const match = text.match(/worker-(\d+)/);
@@ -73,9 +74,11 @@ async function runCrash(phase: string): Promise<void> {
       const name = event.slice('phase-'.length);
       phaseCounts.set(name, (phaseCounts.get(name) ?? 0) + 1);
     }
-    for (const name of ['diagnose', 'fix', 'inspect', 'prove']) {
-      const expected = name === phase ? 2 : 1;
-      assert.equal(phaseCounts.get(name), expected, `${phase}: ${name} phase count`);
+    for (const name of ['diagnose', 'fix', 'inspect', 'prove', 'publish', 'gate']) {
+      const publishing = phase === 'publish' || phase === 'gate';
+      const expected = !publishing && ['publish', 'gate'].includes(name) ? 0 :
+        name === phase ? 2 : 1;
+      assert.equal(phaseCounts.get(name) ?? 0, expected, `${phase}: ${name} phase count`);
     }
     const proofZero = events.filter((event) => event.startsWith('proof-0-')).length;
     assert.equal(proofZero, 2, 'first finished proof batch has exactly two iterations');
@@ -126,5 +129,5 @@ async function runCrash(phase: string): Promise<void> {
 
 test('hunt crash recovery survives SIGKILL in every crew phase',
   { concurrency: true }, async () => {
-  await Promise.all(['diagnose', 'fix', 'inspect', 'prove'].map(runCrash));
+  await Promise.all(['diagnose', 'fix', 'inspect', 'prove', 'publish', 'gate'].map(runCrash));
 });
