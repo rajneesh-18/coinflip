@@ -11,7 +11,7 @@ import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
 export interface FixResult {
-  status: 'finished' | 'failed' | 'connection_lost' | 'timed_out' | 'usage_limit';
+  status: 'finished' | 'failed' | 'connection_lost' | 'timed_out' | 'usage_limit' | 'rate_limited';
   output: string;
   changed: boolean;
   sessionId: string;
@@ -43,13 +43,15 @@ function minimalEnvironment(): Record<string, string> {
   };
 }
 
-function resultMetadata(stdout: string): Pick<FixResult, 'finalText' | 'tokenUsage' | 'modelRequests'> {
+function resultMetadata(stdout: string):
+  Pick<FixResult, 'finalText' | 'tokenUsage' | 'modelRequests'> {
   try {
     const value = JSON.parse(stdout) as Record<string, unknown>;
     const finalText = typeof value.final_text === 'string' ? value.final_text : undefined;
     const usage = value.token_usage ?? value.usage;
     const tokenUsage = usage === undefined ? undefined : JSON.stringify(usage);
-    const requests = value.model_requests ?? value.num_model_requests;
+    const modelSteps = value.model_steps;
+    const requests = value.model_requests ?? value.num_model_requests ?? modelSteps;
     const modelRequests = Number.isSafeInteger(requests) && Number(requests) >= 0
       ? Number(requests) : undefined;
     return { finalText, tokenUsage, modelRequests };
@@ -58,19 +60,28 @@ function resultMetadata(stdout: string): Pick<FixResult, 'finalText' | 'tokenUsa
   }
 }
 
-function hasUsageLimit(stdout: string, stderr: string): boolean {
-  if (/usage limit|rate limit reached/i.test(stderr)) return true;
+function checkLimit(stdout: string, stderr: string): 'rate_limited' | 'usage_limit' | undefined {
+  let errorText = stderr;
   try {
     const result = JSON.parse(stdout) as { error?: unknown; errors?: unknown };
-    return /usage limit|rate limit reached/i.test(
-      `${JSON.stringify(result.error ?? '')} ${JSON.stringify(result.errors ?? '')}`,
-    );
+    errorText = `${stderr} ${JSON.stringify(result.error ?? '')} ${JSON.stringify(result.errors ?? '')}`;
   } catch {
-    return false;
+    // ignore non-json stdout
   }
+  if (/per minute/i.test(errorText)) {
+    return 'rate_limited';
+  }
+  if (/usage limit|quota exhausted|resource_exhausted/i.test(errorText)) {
+    return 'usage_limit';
+  }
+  return undefined;
 }
 
-export async function runFixer(options: {
+function hasUsageLimit(stdout: string, stderr: string): boolean {
+  return checkLimit(stdout, stderr) === 'usage_limit';
+}
+
+export interface RunFixerOptions {
   runId: string;
   worktree: string;
   briefPath: string;
@@ -79,7 +90,11 @@ export async function runFixer(options: {
   sandbox: LocalSandbox;
   programPath?: string;
   sessionStorePath?: string;
-}): Promise<FixResult> {
+  providerProfile?: string;
+  baseModel?: string;
+}
+
+export async function runFixer(options: RunFixerOptions): Promise<FixResult> {
   const command = options.programPath ?? findTirion();
   const args = [
     '--prompt', `@${options.briefPath}`, '--cd', options.worktree,
@@ -87,6 +102,8 @@ export async function runFixer(options: {
     '--max-model-requests', '40', '--access', 'workspace',
     '--shell-sandbox', 'required', '--prompt-permission-mode', 'fail-on-ask',
   ];
+  if (options.providerProfile) args.push('--build-provider-profile', options.providerProfile);
+  if (options.baseModel) args.push('--build-base-model', options.baseModel);
   const wrapper = fileURLToPath(new URL('./worker-wrapper.js', import.meta.url));
   const profile = createShellSubagentProfile({
     id: 'coinflip-fixer', name: 'Coinflip Fixer', runtime: 'shell',
@@ -112,7 +129,11 @@ export async function runFixer(options: {
     const output = [stdout, finished.result?.stderr ?? '',
       finished.error ?? ''].filter(Boolean).join('\n');
     const code = finished.result?.exitCode;
-    if (hasUsageLimit(finished.result?.stdout ?? '', finished.result?.stderr ?? '')) {
+    const limit = checkLimit(finished.result?.stdout ?? '', finished.result?.stderr ?? '');
+    if (limit === 'rate_limited') {
+      return { status: 'rate_limited', output, changed: false, sessionId: session.id };
+    }
+    if (limit === 'usage_limit') {
       return { status: 'usage_limit', output, changed: false, sessionId: session.id };
     }
     if (code === 75) {

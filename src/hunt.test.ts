@@ -138,6 +138,8 @@ test('Detective receives direct imported modules with repository-relative paths'
     }));
     assert.match(prompt, /\"path\":\"bug.js\"/);
     assert.match(prompt, /export const value = 0/);
+    assert.match(prompt, /conditionRates/);
+    assert.match(prompt, /normal.*failed.*1.*2/);
   } finally {
     if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = oldKey;
@@ -193,10 +195,10 @@ test('test-only fixes are rejected first, then kept flagged in outcome and repor
     assert.match(first?.verdict ?? '', /only test code changed: look for the bug/);
     assert.ok(second?.flags.includes('only test code changed'));
     assert.match(pullRequestBody,
-      /Outcome: fixed in test code, check that no bug is hidden/);
+      /Outcome: fixed in test code; check for a hidden bug/);
     assert.equal(value.ledger.outcome(value.id, 'bug.test.js :: flaky'), 'fixed_in_test_code');
     const report = await readFile(join(value.directory, 'runs', `${value.id}.report.md`), 'utf8');
-    assert.match(report, /Outcome: fixed in test code, check that no bug is hidden\./);
+    assert.match(report, /Outcome: fixed in test code; check for a hidden bug\./);
   } finally {
     if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = oldKey;
@@ -212,7 +214,8 @@ test('hunt fixes a flake on its first attempt and commits only the fix', async (
   try {
     await run(value, executor(['bug.test.js :: flaky']));
     const report = await readFile(join(value.directory, 'runs', `${value.id}.report.md`), 'utf8');
-    assert.match(report, /Outcome: fixed_not_published/);
+    assert.match(report, /^not published/m);
+    assert.match(report, /Outcome: proved fixed/);
     assert.equal(value.ledger.outcome(value.id, 'bug.test.js :: flaky'), 'fixed_not_published',
       JSON.stringify({ phases: value.ledger.phases(value.id),
         proofs: value.ledger.proofResults(value.id, 'bug.test.js :: flaky', 1) }));
@@ -322,6 +325,7 @@ test('proof can fail once and the next attempt can pass', async () => {
     assert.ok((briefs[0] ?? '').includes(
       "--test-name-pattern='^flaky$' 'bug.test.js'"));
     assert.match(briefs[0] ?? '', /Suspected bug file: bug.test.js/);
+    assert.match(briefs[0] ?? '', /Failure rates per condition: normal: failed 1 of 2/);
     assert.match(briefs[1] ?? '', /Failure message: still flaky/);
     assert.match(briefs[1] ?? '', /1 of 1 runs failed/);
     assert.match(briefs[1] ?? '', /Previous diff:[\s\S]*bug.js/);
@@ -431,7 +435,7 @@ test('a thrown fixer is retried without repeating completed diagnosis', async ()
     const earlyReport = await readFile(
       join(value.directory, 'runs', `${value.id}.report.md`), 'utf8',
     );
-    assert.match(earlyReport, /after: not proved/);
+    assert.match(earlyReport, /After: not proved/);
     assert.ok(!earlyReport.includes('Outcome: fixed.'));
     await runHunt({ ...settings, resume: true });
     assert.equal(diagnosisCalls, 1);
@@ -618,7 +622,8 @@ test('Sonar failure continues on the fix commit and reuses the pull request', as
     assert.equal(createBodies[0]?.includes('Coinflip never merges'), true);
     assert.match(createBodies[0] ?? '', /1 batches, batch size 2, 1 proof runs, 1 CPU/);
     assert.match(createBodies[0] ?? '', /image node:22\\-alpine/);
-    assert.match(createBodies[0] ?? '', /failed 1 of 2 runs before, 0 of 1 after/);
+    assert.match(createBodies[0] ?? '', /Before: failed 1 of 2/);
+    assert.match(createBodies[0] ?? '', /After: failed 0 of 1/);
     assert.equal(createTitles[0]?.includes('**'), true);
     assert.ok((createTitles[0]?.length ?? 0) <= 120);
     const passedComments = events.filter((event) =>

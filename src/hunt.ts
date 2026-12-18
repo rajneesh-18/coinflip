@@ -17,6 +17,7 @@ import {
 import { createWorktree, worktreeHead } from './worktrees.js';
 import type { DiagnoseCall } from './detective.js';
 import type { ModelReview } from './skeptic.js';
+import type { ConditionProfile } from './conditions.js';
 
 export interface HuntOptions {
   id: string;
@@ -30,6 +31,8 @@ export interface HuntOptions {
   testFiles?: string[];
   iterationTimeout?: number;
   cpus?: number;
+  conditions?: ConditionProfile[];
+  workerModels?: string[];
   ledger: Ledger;
   executor: Executor;
   resume?: boolean;
@@ -107,6 +110,7 @@ function huntWorkflow(maxFlakes: number, tool: ToolDefinition) {
 
 async function runHuntWork(options: HuntOptions): Promise<void> {
   if (options.resume) {
+    options.ledger.clearExhaustedModels(options.id);
     const recordPath = workerRecordPath(options.id);
     const hasWorkerRecord = existsSync(recordPath);
     await stopRecordedWorker(recordPath);
@@ -137,6 +141,7 @@ async function runHuntWork(options: HuntOptions): Promise<void> {
       runKind: 'hunt', maxFlakes: options.maxFlakes, proveRuns: options.proveRuns,
       image: options.image, nodeArgs: options.nodeArgs, testFiles: options.testFiles,
       iterationTimeout: options.iterationTimeout, cpus: options.cpus,
+      conditions: options.conditions, workerModels: options.workerModels,
       publish: options.publish, sonarProject: options.sonarProject,
     });
   } else {
@@ -147,7 +152,11 @@ async function runHuntWork(options: HuntOptions): Promise<void> {
     });
   }
   if (!options.ledger.hasSavedFlakes(options.id)) {
-    const detected = options.ledger.flaky(options.id).slice(0, options.maxFlakes);
+    const flaky = options.ledger.flaky(options.id);
+    const known = new Set(flaky.map((item) => item.name));
+    const conditional = options.ledger.conditionDependent(options.id)
+      .filter((item) => !known.has(item.name));
+    const detected = [...flaky, ...conditional].slice(0, options.maxFlakes);
     options.ledger.setFlakes(options.id, detected);
   }
   const flakes = options.ledger.savedFlakes(options.id);

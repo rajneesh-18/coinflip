@@ -61,6 +61,9 @@ export async function diagnosePhase(
       testIdentity: flake.name,
       failureCount: priorFailures.length > 0 ? priorFailures.length : flake.failed,
       totalRuns: previousProof.length > 0 ? previousProof.length : flake.total,
+      conditionRates: context.ledger.conditionCounts(context.id, flake.name).map((row) => ({
+        condition: row.profile, failed: row.failed, total: row.total,
+      })),
       failureMessages: [
         ...context.ledger.failures(context.id, flake.name),
         ...priorFailures.map((item) => item.reason ?? 'test failed'),

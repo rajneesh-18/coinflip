@@ -7,6 +7,7 @@ export interface DiagnosisInput {
   testIdentity: string;
   failureCount: number;
   totalRuns: number;
+  conditionRates?: Array<{ condition: string; failed: number; total: number }>;
   failureMessages: string[];
   testSource: string;
   modules: Array<{ path: string; source: string }>;

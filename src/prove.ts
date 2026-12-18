@@ -2,6 +2,7 @@ import type { Executor } from './executor.js';
 import type { Ledger, TestResult } from './ledger.js';
 import { log } from './log.js';
 import { retryBatch } from './retry.js';
+import { proofProfile, seedFor, type ConditionProfile } from './conditions.js';
 
 export interface ProofResult {
   passed: boolean;
@@ -27,6 +28,7 @@ export async function proveFix(options: {
   const writeLog = options.writeLog ?? log;
   const beforeCount = options.ledger.flaky(options.id)
     .find((item) => item.name === options.testName)?.failed ?? 0;
+  const bestCondition = proofProfile(options.ledger.conditionCounts(options.id, options.testName));
   const maxBatches = Math.ceil(options.proveRuns / options.batchSize) * 5;
   let batch = 0;
   while (batch < maxBatches) {
@@ -55,8 +57,11 @@ export async function proveFix(options: {
         const items: TestResult[][] = [];
         for (let iteration = 0; iteration < size; iteration += 1) {
           try {
+            const runIndex = realRuns + iteration;
+            const profile: ConditionProfile = runIndex % 3 === 2 ? 'normal' : bestCondition;
             const all = await options.executor.execute(
-              options.target, options.id, batch, iteration, options.testFile,
+              options.target, options.id, batch, iteration, options.testFile, profile,
+              seedFor(`${options.id}:${options.testName}:${profile}`, batch),
             );
             const originalFile = options.testName.split(' :: ')[0] ?? options.testName;
             const normalized = all.map((item) => item.name.startsWith(`${options.testFile} ::`)

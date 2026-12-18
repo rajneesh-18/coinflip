@@ -53,8 +53,11 @@ function ghDriver(): PublisherDriver {
       const gh = requireProgram('gh');
       const output = run(gh, ['pr', 'create', '--repo', input.repository, '--base', input.base,
         '--head', input.branch, '--title', input.title, '--body', input.body], input.target);
-      const number = Number(output.match(/[0-9]+$/)?.[0]);
-      return { number, url: output };
+      const url = output.trim();
+      const slash = url.lastIndexOf('/');
+      const numberText = slash < 0 ? '' : url.slice(slash + 1);
+      const number = Number(numberText);
+      return { number, url };
     },
     hasComment(target, repository, number, marker) {
       const gh = requireProgram('gh');
@@ -85,19 +88,26 @@ function bodyFor(context: HuntPhaseContext, flake: HuntFlake, attempt: number): 
   } catch { /* Keep the bounded fallback for malformed ledger content. */ }
   const phaseRecords = ledger.phases(context.id).filter((phase) => phase.testName === flake.name);
   const modelNames = phaseRecords.map((phase) => phase.model).filter((model) => model !== 'none');
+  const workerModels = phaseRecords.map((phase) => phase.workerModel).filter(Boolean);
   const flags = phaseRecords.flatMap((phase) => phase.flags);
+  const conditions = ledger.conditionCounts(context.id, flake.name)
+    .map((row) => `${row.profile}: failed ${row.failed} of ${row.total}`).join(', ');
   return [
     `Test: ${escapeBody(flake.name)}`,
     `Cause (Detective's hypothesis): ${escapeBody(cause)}`,
-    `failed ${proof?.beforeCount ?? flake.failed} of ${flake.total} runs before, ` +
-      `${proof?.afterCount ?? 0} of ${runInfo?.proveRuns ?? 0} after`,
+    `Before: failed ${proof?.beforeCount ?? flake.failed} of ${proof?.beforeTotal || flake.total}.`,
+    `After: failed ${proof?.afterCount ?? 0} of ${proof?.afterTotal || runInfo?.proveRuns || 0}.`,
+    `Condition failure rates: ${escapeBody(conditions || 'none recorded')}`,
+    `Proof conditions: ${escapeBody(proof?.verdict ?? 'condition unavailable')}`,
     `Flags: ${escapeBody(flags.join(', ') || 'none')}`,
     ...(flags.includes('only test code changed')
-      ? ['Outcome: fixed in test code, check that no bug is hidden'] : []),
+      ? ['Outcome: fixed in test code; check for a hidden bug'] : []),
     `Attempts: ${attempt}`,
     `Models: ${escapeBody([...new Set(modelNames)].join(', ') || 'none')}`,
+    `Worker models: ${escapeBody([...new Set(workerModels)].join(', ') || 'none')}`,
     `Run configuration: ${runInfo?.batches ?? 0} batches, batch size ${runInfo?.batchSize ?? 0}, ` +
       `${runInfo?.proveRuns ?? 0} proof runs, ${runInfo?.cpus ?? 0} CPU, ` +
+      `conditions ${escapeBody(runInfo?.conditions.join(', ') ?? 'normal')}, ` +
       `image ${escapeBody(runInfo?.image ?? '')}`,
     '',
     'Needs a human review. Coinflip never merges.',

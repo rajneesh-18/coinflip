@@ -2,6 +2,7 @@ import { record, save, terminal, testFile } from './phase-common.js';
 import type { HuntFlake, HuntPhaseContext } from './phase-common.js';
 import { proveFix } from './prove.js';
 import { createWorktree, resetWorktree, targetRelativePath } from './worktrees.js';
+import { proofProfile } from './conditions.js';
 
 export async function provePhase(
   context: HuntPhaseContext, flake: HuntFlake, attempt: number,
@@ -42,9 +43,13 @@ export async function provePhase(
     });
     phase.state = result.passed ? 'completed' : 'failed';
     phase.commitId = inspection.commitId;
-    phase.beforeCount = result.beforeCount;
+    phase.beforeCount = flake.failed;
+    phase.beforeTotal = flake.total;
     phase.afterCount = result.afterCount;
-    phase.verdict = result.reason;
+    phase.afterTotal = result.runs;
+    const proofCondition = proofProfile(context.ledger.conditionCounts(context.id, flake.name));
+    phase.verdict = `${result.reason}; proof condition ${proofCondition} for two thirds, ` +
+      'normal for one third';
     await save(context, phase, started);
     const published = Boolean(context.ledger.getRun(context.id)?.publish);
     const testOnly = inspection.flags.includes('only test code changed');

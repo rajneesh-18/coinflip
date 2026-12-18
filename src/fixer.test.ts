@@ -27,6 +27,22 @@ if (settings.mode === 'usage') {
   console.log(JSON.stringify({ error: 'usage limit reached' }));
   process.exit(1);
 }
+if (settings.mode === 'quota') {
+  console.error('quota exhausted; resets in 27d 16h (2027-01-15 06:49)');
+  process.exit(1);
+}
+if (settings.mode === 'stdout-quota') {
+  console.log(JSON.stringify({ final_text: 'quota exhausted' }));
+  process.exit(1);
+}
+if (settings.mode === 'rate-limit') {
+  console.error('rate limit exceeded per minute');
+  process.exit(1);
+}
+if (settings.mode === 'resource-exhausted') {
+  console.error('RESOURCE_EXHAUSTED error');
+  process.exit(1);
+}
 if (settings.mode === 'permission') {
   console.log(JSON.stringify({ exit_classification: 'permission_fail' }));
   process.exit(1);
@@ -38,8 +54,8 @@ if (settings.mode === 'nonzero-changed') {
 }
 if (settings.mode === 'success' || settings.mode === 'retry') {
   writeFileSync(join(root, 'changed'), 'yes');
-  console.log(JSON.stringify({ final_text: 'worker summary', token_usage: { total_tokens: 17 },
-    model_requests: 3 }));
+  console.log(JSON.stringify({ final_text: 'worker summary',
+    usage: { turn: { input_tokens: 11, output_tokens: 7 } }, model_steps: 3 }));
 }
 process.exit(0);
 `;
@@ -100,7 +116,7 @@ test('fixer succeeds with exact arguments and a minimal worker environment', asy
     assert.equal(result.status, 'finished', result.output);
     assert.equal(result.changed, true);
     assert.equal(result.finalText, 'worker summary');
-    assert.equal(result.tokenUsage, '{"total_tokens":17}');
+    assert.equal(result.tokenUsage, '{"turn":{"input_tokens":11,"output_tokens":7}}');
     assert.equal(result.modelRequests, 3);
     const captured = JSON.parse((await readFile(join(value.directory, 'args.jsonl'),
       'utf8')).trim()) as { args: string[]; gemini?: string; sonar?: string };
@@ -142,6 +158,24 @@ test('fixer recognizes empty diff, connection retry, timeout and usage limit', a
   const usage = await setup('usage');
   try { assert.equal((await execute(usage)).status, 'usage_limit'); }
   finally { await cleanup(usage); }
+  const quota = await setup('quota');
+  try { assert.equal((await execute(quota)).status, 'usage_limit'); }
+  finally { await cleanup(quota); }
+  const stdoutQuota = await setup('stdout-quota');
+  try {
+    const result = await execute(stdoutQuota);
+    assert.notEqual(result.status, 'usage_limit');
+  } finally { await cleanup(stdoutQuota); }
+  const rateLimit = await setup('rate-limit');
+  try {
+    const result = await execute(rateLimit);
+    assert.equal(result.status, 'rate_limited');
+  } finally { await cleanup(rateLimit); }
+  const resourceExhausted = await setup('resource-exhausted');
+  try {
+    const result = await execute(resourceExhausted);
+    assert.equal(result.status, 'usage_limit');
+  } finally { await cleanup(resourceExhausted); }
 });
 
 test('any exit 1 with changed work is marked worker stopped early', async () => {

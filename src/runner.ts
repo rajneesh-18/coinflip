@@ -13,6 +13,9 @@ import type { TestResult } from './ledger.js';
 import { log } from './log.js';
 import { findProgram } from './program-path.js';
 import { retryBatch, type Delay } from './retry.js';
+import {
+  profileForBatch, seedFor, timeoutMultiplier, type ConditionProfile,
+} from './conditions.js';
 
 export function batchWorkflow(count: number, batchTool: ToolDefinition) {
   return defineWorkflow({
@@ -76,6 +79,10 @@ export async function executeBatch(options: {
 }): Promise<void> {
   const { id, batch, target, batchSize, ledger, executor, delay } = options;
   const writeLog = options.writeLog ?? log;
+  const run = ledger.getRun(id);
+  const requested = run?.conditions ?? ['normal'];
+  const savedCondition = ledger.setBatchCondition(id, batch,
+    profileForBatch(requested, batch), seedFor(id, batch));
   if (ledger.hasBatch(id, batch)) return;
   const results = await retryBatch({
     delay,
@@ -87,12 +94,14 @@ export async function executeBatch(options: {
     execute: async () => {
       const memory = process.memoryUsage();
       ledger.recordActivity(id);
-      await writeLog(id, `batch ${batch} started memory_rss_bytes=${memory.rss} ` +
+      await writeLog(id, `batch ${batch} started condition=${savedCondition.profile} ` +
+        `seed=${savedCondition.seed} memory_rss_bytes=${memory.rss} ` +
         `memory_heap_used_bytes=${memory.heapUsed}`);
       const items: TestResult[][] = [];
       for (let iteration = 0; iteration < batchSize; iteration += 1) {
         try {
-          items.push(await executor.execute(target, id, batch, iteration));
+          items.push(await executor.execute(target, id, batch, iteration, undefined,
+            savedCondition.profile, savedCondition.seed));
         } catch (error) {
           const reason = error instanceof Error ? error.message : String(error);
           await writeLog(id, `infrastructure batch=${batch} iteration=${iteration}: ${reason}`);
@@ -157,6 +166,8 @@ export async function runBatches(options: {
   testFiles?: string[];
   iterationTimeout?: number;
   cpus?: number;
+  conditions?: ConditionProfile[];
+  workerModels?: string[];
   publish?: string;
   sonarProject?: string;
 }): Promise<void> {
@@ -167,12 +178,14 @@ export async function runBatches(options: {
       kind: options.runKind, maxFlakes: options.maxFlakes, proveRuns: options.proveRuns,
       image: options.image, nodeArgs: options.nodeArgs, testFiles: options.testFiles,
       iterationTimeout: options.iterationTimeout, cpus: options.cpus,
+      conditions: options.conditions, workerModels: options.workerModels,
       publish: options.publish, sonarProject: options.sonarProject, startedAt: Date.now(),
     });
   }
   const run = ledger.getRun(id);
   if (!run) throw new Error(`Unknown run: ${ id }`);
-  await log(id, `configuration iteration-timeout=${run.iterationTimeout}s cpus=${run.cpus}`);
+  await log(id, `configuration iteration-timeout=${run.iterationTimeout}s cpus=${run.cpus} ` +
+    `conditions=${run.conditions.join(',')}`);
   if (options.resume) {
     if (run.commitId !== revision.commitId || run.dirty !== revision.dirty) {
       throw new Error('Target commit or dirty state changed since run; refusing to resume');

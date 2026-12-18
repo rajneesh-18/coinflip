@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import { existsSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { parseArgs } from 'node:util';
+import { parseConditions } from './conditions.js';
 import { Ledger } from './ledger.js';
 import { DockerExecutor, FakeExecutor } from './executor.js';
 import { runBatches } from './runner.js';
@@ -8,27 +10,50 @@ import { runHunt } from './hunt.js';
 import { log } from './log.js';
 import { writeReport } from './report.js';
 
-function argument(args: string[], key: string, fallback = ''): string {
-  const index = args.indexOf(key);
-  return index < 0 ? fallback : args[index + 1] ?? fallback;
-}
+const optionDefinitions = {
+  'run-id': { type: 'string' }, target: { type: 'string' },
+  batches: { type: 'string' }, 'batch-size': { type: 'string' },
+  'max-flakes': { type: 'string' }, 'min-hours': { type: 'string' },
+  'prove-runs': { type: 'string' }, image: { type: 'string' },
+  'iteration-timeout': { type: 'string' }, cpus: { type: 'string' },
+  'node-arg': { type: 'string', multiple: true }, 'test-file': { type: 'string', multiple: true },
+  'worker-model': { type: 'string', multiple: true },
+  publish: { type: 'string' }, 'sonar-project': { type: 'string' }, conditions: { type: 'string' },
+} as const;
 
-function strictOption(args: string[], key: string): string {
-  const indexes = args.flatMap((value, index) => value === key ? [index] : []);
-  if (indexes.length > 1) throw new Error(`${key} may be given only once`);
-  const index = indexes[0];
-  if (index === undefined) return '';
-  const value = args[index + 1];
-  if (!value || value.startsWith('--')) throw new Error(`${key} requires a value`);
-  return value;
-}
-
-function repeatedArguments(args: string[], key: string): string[] {
-  const values: string[] = [];
+function cliValues(args: string[]) {
+  const normalized: string[] = [];
   for (let index = 0; index < args.length; index += 1) {
-    if (args[index] === key && args[index + 1]) values.push(args[index + 1]!);
+    if ((args[index] === '--node-arg' || args[index] === '--worker-model') && args[index + 1]) {
+      normalized.push(`${args[index]}=${args[index + 1]}`);
+      index += 1;
+    } else normalized.push(args[index]!);
   }
-  return values;
+  const counts = new Map<string, number>();
+  for (const arg of normalized) {
+    const name = arg.startsWith('--') ? arg.split('=')[0]!.slice(2) : arg;
+    const def = optionDefinitions[name as keyof typeof optionDefinitions];
+    if (def && !('multiple' in def && def.multiple)) {
+      counts.set(name, (counts.get(name) ?? 0) + 1);
+      if ((counts.get(name) ?? 0) > 1) {
+        throw new Error(`Option --${name} can only be specified once`);
+      }
+    }
+  }
+  return parseArgs({ args: normalized, options: optionDefinitions, strict: true,
+    allowPositionals: false }).values;
+}
+
+function get(values: ReturnType<typeof cliValues>, key: string, fallback = ''): string {
+  const value = values[key as keyof typeof values];
+  return typeof value === 'string' ? value : fallback;
+}
+
+function repeated(values: ReturnType<typeof cliValues>, key: string): string[] {
+  const value = values[key as keyof typeof values];
+  if (Array.isArray(value)) return value;
+  if (typeof value === 'string') return [value];
+  return [];
 }
 
 function validateTestFiles(target: string, files: string[]): void {
@@ -65,33 +90,47 @@ function positiveInteger(value: string, label: string): number {
 }
 
 async function main(): Promise<void> {
-  const args = process.argv.slice(2);
-  const command = args.shift();
-  const id = argument(args, '--run-id');
+  const command = process.argv[2];
+  const args = process.argv.slice(3);
+  const values = cliValues(args);
+  const id = get(values, 'run-id');
   if (!id) throw new Error('--run-id is required');
   validateRunId(id);
   const ledger = new Ledger(resolve('.coinflip/ledger.sqlite'));
   try {
     if (command === 'hunt') {
-      const targetArgument = argument(args, '--target');
+      const targetArgument = get(values, 'target');
       if (!targetArgument) throw new Error('--target is required');
       const target = resolve(targetArgument);
       if (!existsSync(target)) throw new Error(`Target does not exist: ${target}`);
-      const batches = positiveInteger(argument(args, '--batches', '1'), '--batches');
-      const batchSize = positiveInteger(argument(args, '--batch-size', '25'), '--batch-size');
-      const maxFlakes = positiveInteger(argument(args, '--max-flakes', '3'), '--max-flakes');
-      const minHoursValue = argument(args, '--min-hours');
+      const batches = positiveInteger(get(values, 'batches', '1'), '--batches');
+      const batchSize = positiveInteger(get(values, 'batch-size', '25'), '--batch-size');
+      const maxFlakes = positiveInteger(get(values, 'max-flakes', '3'), '--max-flakes');
+      const minHoursValue = get(values, 'min-hours');
       const minHours = minHoursValue ? positiveNumber(minHoursValue, '--min-hours') : 0;
-      const proveRuns = positiveInteger(argument(args, '--prove-runs', '300'), '--prove-runs');
-      const image = argument(args, '--image', 'node:22-alpine');
+      const proveRuns = positiveInteger(get(values, 'prove-runs', '300'), '--prove-runs');
+      const image = get(values, 'image', 'node:22-alpine');
       const iterationTimeout = positiveNumber(
-        argument(args, '--iteration-timeout', '120'), '--iteration-timeout',
+        get(values, 'iteration-timeout', '120'), '--iteration-timeout',
       );
-      const cpus = positiveNumber(argument(args, '--cpus', '1'), '--cpus');
-      const nodeArgs = repeatedArguments(args, '--node-arg');
-      const testFiles = repeatedArguments(args, '--test-file');
-      const publish = strictOption(args, '--publish');
-      const sonarProject = strictOption(args, '--sonar-project');
+      const cpus = positiveNumber(get(values, 'cpus', '1'), '--cpus');
+      const conditions = parseConditions(get(values, 'conditions', 'normal'));
+      const nodeArgs = repeated(values, 'node-arg');
+      const testFiles = repeated(values, 'test-file');
+      const workerModels = repeated(values, 'worker-model');
+      for (const model of workerModels) {
+        const slash = model.indexOf('/');
+        if (slash <= 0) {
+          throw new Error(`--worker-model must be provider/model: ${model}`);
+        }
+        const provider = model.slice(0, slash);
+        const baseModel = model.slice(slash + 1);
+        if (!/^[A-Za-z0-9._-]+$/.test(provider) || !/^[A-Za-z0-9._-]+$/.test(baseModel)) {
+          throw new Error(`--worker-model has invalid provider or model: ${model}`);
+        }
+      }
+      const publish = get(values, 'publish');
+      const sonarProject = get(values, 'sonar-project');
       if (Boolean(publish) !== Boolean(sonarProject)) {
         throw new Error('--publish and --sonar-project must be given together');
       }
@@ -112,31 +151,40 @@ async function main(): Promise<void> {
       await log(id, 'hunt start');
       await runHunt({
         id, target, batches, batchSize, maxFlakes, proveRuns, image, nodeArgs, testFiles,
-        iterationTimeout, cpus, ledger, publish, sonarProject,
+        workerModels, iterationTimeout, cpus, conditions, ledger, publish, sonarProject,
         executor: makeExecutor({ image, nodeArgs, testFiles, iterationTimeout, cpus }),
         ...(minHours ? { minHours } : {}),
       });
     } else if (command === 'run') {
-      const targetArgument = argument(args, '--target');
+      const targetArgument = get(values, 'target');
       if (!targetArgument) throw new Error('--target is required');
       const target = resolve(targetArgument);
       if (!existsSync(target)) throw new Error(`Target does not exist: ${target}`);
-      const batches = positiveInteger(argument(args, '--batches', '1'), '--batches');
-      const batchSize = positiveInteger(argument(args, '--batch-size', '25'), '--batch-size');
+      if (repeated(values, 'worker-model').length > 0 ||
+          get(values, 'publish') ||
+          get(values, 'sonar-project') ||
+          get(values, 'max-flakes') ||
+          get(values, 'prove-runs') ||
+          get(values, 'min-hours')) {
+        throw new Error('run does not accept hunt options');
+      }
+      const batches = positiveInteger(get(values, 'batches', '1'), '--batches');
+      const batchSize = positiveInteger(get(values, 'batch-size', '25'), '--batch-size');
       if (ledger.getRun(id)) throw new Error(`Run ${id} already exists; use resume`);
-      const image = argument(args, '--image', 'node:22-alpine');
+      const image = get(values, 'image', 'node:22-alpine');
       const iterationTimeout = positiveNumber(
-        argument(args, '--iteration-timeout', '120'), '--iteration-timeout',
+        get(values, 'iteration-timeout', '120'), '--iteration-timeout',
       );
-      const cpus = positiveNumber(argument(args, '--cpus', '1'), '--cpus');
-      const nodeArgs = repeatedArguments(args, '--node-arg');
-      const testFiles = repeatedArguments(args, '--test-file');
+      const cpus = positiveNumber(get(values, 'cpus', '1'), '--cpus');
+      const conditions = parseConditions(get(values, 'conditions', 'normal'));
+      const nodeArgs = repeated(values, 'node-arg');
+      const testFiles = repeated(values, 'test-file');
       validateTestFiles(target, testFiles);
       const executor = makeExecutor({ image, nodeArgs, testFiles, iterationTimeout, cpus });
       await log(id, 'start');
       await runBatches({
         id, target, batches, batchSize, ledger, executor, image, nodeArgs, testFiles,
-        iterationTimeout, cpus,
+        iterationTimeout, cpus, conditions,
       });
     } else if (command === 'resume') {
       const run = ledger.getRun(id);
@@ -153,9 +201,9 @@ async function main(): Promise<void> {
           nodeArgs: run.nodeArgs, testFiles: run.testFiles,
           iterationTimeout: run.iterationTimeout, cpus: run.cpus,
           ledger, executor, resume: true, publish: run.publish,
-          sonarProject: run.sonarProject,
-          ...(argument(args, '--min-hours') ? {
-            minHours: positiveNumber(argument(args, '--min-hours'), '--min-hours'),
+          sonarProject: run.sonarProject, conditions: run.conditions,
+          ...(get(values, 'min-hours') ? {
+            minHours: positiveNumber(get(values, 'min-hours'), '--min-hours'),
           } : {}),
         });
       } else {
@@ -172,6 +220,8 @@ async function main(): Promise<void> {
         run: ledger.getRun(id),
         progress: ledger.progress(id),
         flaky: ledger.flaky(id),
+        conditionCounts: ledger.conditionCounts(id),
+        dependsOnConditions: ledger.conditionDependent(id),
         phases: ledger.phases(id),
         outcomes: Object.fromEntries(ledger.savedFlakes(id).map((flake) => [
           flake.name, ledger.outcome(id, flake.name) === 'fixed_in_test_code'

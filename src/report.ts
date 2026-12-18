@@ -28,52 +28,68 @@ function evidenceFor(phase: PhaseRecord | undefined): string {
   }
 }
 
-function reportTest(ledger: Ledger, id: string, name: string, proveRuns: number): string[] {
+
+function reportTest(ledger: Ledger, id: string, name: string): string[] {
   const phases = ledger.phases(id).filter((phase) => phase.testName === name);
+  const run = ledger.getRun(id);
   const proof = [...phases].reverse().find((phase) => phase.phase === 'prove');
   const outcome = ledger.outcome(id, name);
   const inspect = phaseFor(phases, 'inspect');
   const gate = phaseFor(phases, 'gate');
   const publish = phaseFor(phases, 'publish');
   const flags = [...new Set(phases.flatMap((phase) => phase.flags))];
-  const lines = [`### ${name}`, `Cause: ${causeFor(phaseFor(phases, 'diagnose'))}`];
-  if (proof && proof.state === 'completed') {
-    lines.push(`Before and after: failed ${proof.beforeCount} of ${proveRuns}, then ` +
-      `${proof.afterCount} of ${proveRuns}.`);
+  const flake = ledger.savedFlakes(id).find((item) => item.name === name);
+  const shortName = name.split(' :: ').at(-1) ?? name;
+  const rawCause = causeFor(phaseFor(phases, 'diagnose')).replace(/\s+/g, ' ');
+  const cause = (rawCause.split(/(?<=[.!?])\s+/)[0] ?? rawCause).slice(0, 200);
+  const lines = [`### ${shortName}`, `Cause: ${cause}`];
+  if (proof) {
+    lines.push(`Before: failed ${proof.beforeCount} of ${proof.beforeTotal || flake?.total || 0}.`);
+    lines.push(`After: failed ${proof.afterCount} of ${proof.afterTotal || run?.proveRuns || 0}.`);
   } else {
-    const flake = ledger.savedFlakes(id).find((item) => item.name === name);
-    lines.push(`Before: failed ${flake?.failed ?? 0} of ${flake?.total ?? 0}; ` +
-      'after: not proved.');
+    lines.push(`Before: failed ${flake?.failed ?? 0} of ${flake?.total ?? 0}.`);
+    lines.push('After: not proved.');
   }
-  if (publish) {
-    try {
-      const pr = JSON.parse(publish.verdict) as { url?: string };
-      if (pr.url) lines.push(`Pull request: ${pr.url}`);
-    } catch { /* Malformed ledger data is not presented as a link. */ }
-  } else {
-    lines.push('Pull request: none recorded');
+  const conditionCounts = ledger.conditionCounts(id, name);
+  if (conditionCounts.length > 0) {
+    lines.push(`Conditions: ${conditionCounts.map((row) =>
+      `failed ${row.failed} of ${row.total} ${row.profile}`).join(', ')}.`);
   }
-  if (proof?.state === 'completed' && proof.afterCount === 0) {
-    lines.push(`Zero failures in ${proveRuns} runs means a failure rate probably below ` +
-      `${3 / proveRuns} (95% confidence), not zero.`);
+  if (ledger.conditionDependent(id).some((item) => item.name === name)) {
+    lines.push('Classification: depends on conditions.');
   }
-  const gateStatus = gate ? gateStatusOf(gate) : 'unknown';
-  lines.push(`Gate: ${gateStatus}`);
-  if (gateStatus === 'unknown') lines.push('Gate unknown.');
-  if (inspect?.flags.includes('model review skipped')) lines.push('Model review skipped.');
-  lines.push(`Flags: ${flags.join(', ') || 'none'}`);
+  const workerModels = phases.map((phase) => phase.workerModel).filter(Boolean);
+  if (workerModels.length > 0) {
+    lines.push(`Worker model: ${[...new Set(workerModels)].join(', ')}.`);
+  }
+  const gateStatus = gate ? gateStatusOf(gate) : 'not run';
+  lines.push(`Gate: ${gateStatus}.`);
+  if (run?.publish) {
+    if (!publish) {
+      lines.push('Pull request: none recorded');
+    } else {
+      try {
+        const pr = JSON.parse(publish.verdict) as { url?: string };
+        lines.push(`Pull request: ${pr.url ?? 'not recorded'}`);
+      } catch { lines.push('Pull request: not recorded'); }
+    }
+  }
+  if (proof) {
+    const marker = proof.verdict.indexOf('proof condition ');
+    lines.push(`Proof conditions: ${marker < 0 ? 'recorded' : proof.verdict.slice(marker)}.`);
+  }
+  if (inspect?.flags.includes('model review skipped')) flags.push('model review skipped');
+  lines.push(`Flags: ${[...new Set(flags)].join(', ') || 'none'}.`);
+  let plainOutcome: string = outcome;
+  if (outcome === 'ready_for_review') plainOutcome = 'proved; review required';
+  if (outcome === 'fixed_in_test_code') {
+    plainOutcome = 'fixed in test code; check for a hidden bug';
+  }
+  if (outcome === 'fixed_not_published') plainOutcome = 'proved fixed';
+  if (outcome === 'needs_you') plainOutcome = 'needs human attention';
+  lines.push(`Outcome: ${plainOutcome}.`);
   if (outcome === 'needs_you' || outcome === 'pending') {
-    lines.push(`Needs a human (${outcome}): ${causeFor(phaseFor(phases, 'diagnose'))}.`);
     lines.push(`Evidence: ${evidenceFor(phaseFor(phases, 'diagnose'))}`);
-  } else if (outcome === 'fixed_in_test_code') {
-    lines.push('Outcome: fixed in test code, check that no bug is hidden.');
-  } else if (outcome === 'fixed_not_published' || outcome === 'fixed' ||
-    outcome === 'ready_for_review') {
-    const result = outcome === 'ready_for_review'
-      ? 'proved, gate passed; human review remains' : outcome;
-    lines.push(`Outcome: ${result}.`);
-  } else {
-    lines.push(`Outcome: ${outcome}; not proved fixed.`);
   }
   return lines;
 }
@@ -131,11 +147,10 @@ export async function writeReport(
   const content = [
     `# ${opening}`,
     '',
-    ...flakes.flatMap((flake) => reportTest(ledger, id, flake.name, run.proveRuns)),
+    ...(!run.publish ? ['not published', ''] : []),
+    ...flakes.flatMap((flake) => reportTest(ledger, id, flake.name)),
     flakes.length === 0 ? 'No test failure was proved.' : '',
-    ...ledger.cleanTestRuns(id).map((item) =>
-      `${item.name}: zero failures in ${item.total} runs means a failure rate probably ` +
-      `below ${3 / item.total} (95% confidence), not zero.`),
+    `${ledger.cleanTestRuns(id).length} stable tests had no failures.`,
     '',
     '## Run facts',
     `Total test runs: ${stats.results}.`,
@@ -144,8 +159,9 @@ export async function writeReport(
     `Crashes survived (resumes): ${ledger.resumeCount(id)}.`,
     `Infrastructure failures: ${stats.infrastructure}.`,
     `Model calls: ${stats.modelCalls}.`,
-    `Tirion runs and tokens: ${stats.modelCalls} calls; ` +
-      `${stats.tokens || 'unknown'} tokens.`,
+    `Tirion: ${stats.modelCalls} model requests; input tokens ${stats.inputTokens ?? 'unknown'}; ` +
+      `output tokens ${stats.outputTokens ?? 'unknown'}.`,
+    `Zero failures in ${run.proveRuns} runs means a failure rate probably below ${3 / run.proveRuns} (95% confidence), not zero.`,
     '',
   ].filter((line) => line !== '').join('\n');
   await mkdir('runs', { recursive: true });

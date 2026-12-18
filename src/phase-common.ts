@@ -95,7 +95,8 @@ export function slug(name: string): string {
 }
 
 export async function defaultFixer(input: {
-  worktree: string; briefPath: string;
+  worktree: string; briefPath: string; testName?: string; attempt?: number;
+  providerProfile?: string; baseModel?: string;
 }): Promise<FixResult> {
   const sandbox = new LocalSandbox({
     mode: 'local', root: input.worktree, confineShell: 'off', inheritEnv: false,
@@ -105,6 +106,7 @@ export async function defaultFixer(input: {
       runId: input.briefPath.split('/').at(-2) ?? 'hunt', worktree: input.worktree,
       briefPath: input.briefPath, timeoutSeconds: 900,
       changed: async () => (await getDiff(input.worktree)).length > 0, sandbox,
+      providerProfile: input.providerProfile, baseModel: input.baseModel,
     });
   } finally {
     await sandbox.dispose();

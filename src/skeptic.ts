@@ -48,8 +48,14 @@ export async function geminiReview(
   return { ...result.value, model: result.model };
 }
 
-const CHEATING_LINE = /(?:\.skip\s*\(|\.todo\s*\(|\.only\s*\(|\btest\s*\.\s*(?:skip|todo|only)\b)/i;
-const TEST_FILE = /(?:\.test|\.spec|[-_]test)\.[cm]?[jt]sx?$|(?:^|\/)test\.[cm]?[jt]sx?$|(?:^|\/)tests?\//;
+const CHEATING_LINE = new RegExp(
+  '(?:\\.skip\\s*\\(|\\.todo\\s*\\(|\\.only\\s*\\(|' +
+  '\\btest\\s*\\.\\s*(?:skip|todo|only)\\b)', 'i',
+);
+const TEST_FILE = new RegExp(
+  '(?:\\.test|\\.spec|[-_]test)\\.[cm]?[jt]sx?$|' +
+  '(?:^|/)test\\.[cm]?[jt]sx?$|(?:^|/)tests?/',
+);
 
 type Token = { value: string; start: number; end: number };
 export interface TestFileVersion { oldSource: string; newSource: string }
@@ -104,7 +110,8 @@ function callEnd(tokens: Token[], open: number): number {
 function assertions(source: string): string[] {
   const tokens = tokenize(source);
   const found: string[] = [];
-  for (let index = 0; index < tokens.length; index += 1) {
+  let index = 0;
+  while (index < tokens.length) {
     const start = index;
     let open = -1;
     if (tokens[index]?.value === 'assert' ||
@@ -120,7 +127,10 @@ function assertions(source: string): string[] {
       while (tokens[cursor]?.value === '.' && tokens[cursor + 1]) cursor += 2;
       if (tokens[cursor]?.value === '(') open = cursor;
     }
-    if (open < 0) continue;
+    if (open < 0) {
+      index += 1;
+      continue;
+    }
     let end = callEnd(tokens, open);
     while (tokens[end + 1]?.value === '.' && tokens[end + 2]) {
       const nextOpen = end + 3;
@@ -129,7 +139,7 @@ function assertions(source: string): string[] {
     }
     const expression = tokens.slice(start, end + 1).map((token) => token.value).join('');
     found.push(expression);
-    index = end;
+    index = end + 1;
   }
   return found;
 }
@@ -143,7 +153,7 @@ function testNames(source: string): string[] {
     const name = tokens[index + 2]?.value;
     if (name?.startsWith('"') || name?.startsWith("'")) names.push(name);
   }
-  return names.sort();
+  return names.sort((left, right) => left.localeCompare(right, 'en'));
 }
 
 function earlyTestReturn(source: string): boolean {
@@ -209,13 +219,16 @@ export function inspectDiff(
     if (!TEST_FILE.test(path)) continue;
     changedTestFiles.add(path);
     rejected.push(...assertionChanges(version.oldSource, version.newSource));
-    if (JSON.stringify(testNames(version.oldSource)) !== JSON.stringify(testNames(version.newSource))) {
+    const oldNames = JSON.stringify(testNames(version.oldSource));
+    const newNames = JSON.stringify(testNames(version.newSource));
+    if (oldNames !== newNames) {
       rejected.push(`test name changed: ${path}`);
     }
     if (earlyTestReturn(version.newSource) && !earlyTestReturn(version.oldSource)) {
       rejected.push(`test body returns early: ${path}`);
     }
-    const hasOtherCodeCause = /(?:src\/|\.js\b|\.ts\b|module|implementation|source code)/i.test(diagnosis);
+    const causePattern = /(?:src\/|\.js\b|\.ts\b|module|implementation|source code)/i;
+    const hasOtherCodeCause = causePattern.test(diagnosis);
     if (hasOtherCodeCause && addedSensitiveToken(version.oldSource, version.newSource)) {
       rejected.push(`test controls time, randomness, or timers for an external cause: ${path}`);
     }
@@ -223,6 +236,10 @@ export function inspectDiff(
   if (changedTestFiles.size > 0) flags.push('test file changed');
   const root = targetDirectory.replaceAll('\\', '/').replace(/\/$/, '');
   const files = diff.split(/^diff --git /m).slice(1);
+  const dependencyFiles = new Set([
+    'package.json', 'package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock', 'pnpm-lock.yaml',
+  ]);
+  const configFilePattern = /(?:^|\/)(?:[^/]*config[^/]*|[^/]*\.config\.[^/]+)$/;
   const changedPaths = files.flatMap((section) => {
     const header = section.split('\n', 1)[0] ?? '';
     return [...header.matchAll(/(?:^| )([ab]\/[^ ]+)/g)].map((item) => item[1]!.slice(2));
@@ -242,14 +259,18 @@ export function inspectDiff(
     const oldPath = paths[0] ?? '';
     const newPath = paths[1] ?? oldPath;
     const deleted = /^\+\+\+ \/dev\/null/m.test(section);
-    const newLines = section.split('\n').filter((line) => line.startsWith('+') && !line.startsWith('+++'));
-    const oldLines = section.split('\n').filter((line) => line.startsWith('-') && !line.startsWith('---'));
+    const newLines = section.split('\n')
+      .filter((line) => line.startsWith('+') && !line.startsWith('+++'));
+    const oldLines = section.split('\n')
+      .filter((line) => line.startsWith('-') && !line.startsWith('---'));
     if (deleted && /(?:\.test|\.spec|[-_]test)\.[cm]?[jt]sx?$/.test(oldPath)) {
       rejected.push('deleted test');
     }
     for (const path of [oldPath, newPath]) {
-      if (/(?:^|\/)(?:package\.json|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml)$/.test(path) ||
-        /(?:^|\/)(?:[^/]*config[^/]*|[^/]*\.config\.[^/]+)$/.test(path)) {
+      const fileName = path.split('/').at(-1) ?? '';
+      const dependencyFile = dependencyFiles.has(fileName);
+      const configFile = configFilePattern.test(path);
+      if (dependencyFile || configFile) {
         rejected.push('test configuration, package.json, or dependencies changed');
       }
       if (root && path !== root && !path.startsWith(`${root}/`)) {

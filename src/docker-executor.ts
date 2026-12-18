@@ -1,11 +1,33 @@
 import { spawn } from 'node:child_process';
+import { readdirSync } from 'node:fs';
+import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { requireDocker } from './program-path.js';
 import type { Executor } from './executor.js';
 import type { TestResult } from './ledger.js';
 import { parseReporterOutput } from './reporter-output.js';
+import { shuffled, timeoutMultiplier, type ConditionProfile } from './conditions.js';
 
 const reporterPath = fileURLToPath(new URL('./reporter.js', import.meta.url));
+const loadScriptPath = fileURLToPath(new URL('./condition-load.js', import.meta.url));
+
+function discoverTestFiles(root: string): string[] {
+  const found: string[] = [];
+  const visit = (directory: string, inTests: boolean): void => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      if (entry.name === 'node_modules' || entry.name.startsWith('.')) continue;
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) {
+        visit(path, inTests || entry.name === 'test' || entry.name === 'tests');
+      } else if (entry.isFile() && /[.][cm]?[jt]sx?$/.test(entry.name) &&
+        (inTests || /(?:[.]test|[.]spec)[.][cm]?[jt]sx?$/.test(entry.name))) {
+        found.push(relative(root, path));
+      }
+    }
+  };
+  visit(root, false);
+  return found;
+}
 
 export function dockerArgs(
   target: string,
@@ -15,15 +37,24 @@ export function dockerArgs(
   testFiles: string[] = [],
   nodeArgs: string[] = [],
   cpus = 1,
+  profile: ConditionProfile = 'normal',
+  seed = 0,
 ) {
+  const cpuLimit = profile === 'low-cpu' ? 0.25 : cpus;
+  const tmpfs = ['normal', 'low-cpu', 'busy', 'order'].includes(profile);
+  const orderCandidates = profile === 'order' && testFiles.length === 0
+    ? discoverTestFiles(target) : testFiles;
+  const testFilesInOrder = profile === 'order'
+    ? shuffled(orderCandidates, seed) : orderCandidates;
   return [
     'run', '--rm', '--init', '--name', name, '--label', `coinflip.run=${runId}`,
-    '--memory', '1g', '--cpus', String(cpus), '--network', 'none',
-    '-e', 'TZ=UTC', '--tmpfs', '/tmp',
+    '--memory', '1g', '--cpus', String(cpuLimit), '--network', 'none',
+    '-e', 'TZ=UTC', ...(tmpfs ? ['--tmpfs', '/tmp'] : []),
     '-v', `${target}:/work:ro`, '-v', `${reporterPath}:/coinflip/reporter.mjs:ro`,
-    '-w', '/work', image, 'node', '--test',
-    '--test-reporter=/coinflip/reporter.mjs',
-    '--test-reporter-destination=stdout', ...nodeArgs, ...testFiles,
+    '-v', `${loadScriptPath}:/coinflip/condition-load.js:ro`,
+    '-w', '/work', image, 'node', '/coinflip/condition-load.js', profile,
+    '--test', '--test-reporter=/coinflip/reporter.mjs',
+    '--test-reporter-destination=stdout', ...nodeArgs, ...testFilesInOrder,
   ];
 }
 
@@ -64,6 +95,8 @@ export class DockerExecutor implements Executor {
     batch: number,
     iteration: number,
     testFile?: string,
+    profile: ConditionProfile = 'normal',
+    seed = 0,
   ): Promise<TestResult[]> {
     const files = testFile ? [testFile] : this.testFiles;
     const name = `coinflip-${runId}-${batch}-${iteration}`;
@@ -76,7 +109,7 @@ export class DockerExecutor implements Executor {
       signal: NodeJS.Signals | null;
     }>((resolve) => {
       const args = dockerArgs(
-        target, name, runId, this.image, files, this.nodeArgs, this.cpus,
+        target, name, runId, this.image, files, this.nodeArgs, this.cpus, profile, seed,
       );
       const child = spawn(requireDocker(), args, {
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -93,7 +126,7 @@ export class DockerExecutor implements Executor {
       const timer = setTimeout(() => {
         timedOut = true;
         child.kill('SIGKILL');
-      }, this.timeoutMs);
+      }, this.timeoutMs * timeoutMultiplier(profile));
       child.once('close', (code, signal) => {
         clearTimeout(timer);
         resolve({ code, signal });

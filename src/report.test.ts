@@ -31,11 +31,13 @@ test('report uses ledger outcomes and does not claim unproved fixes', async () =
     const report = await readFile(path, 'utf8');
     assert.match(report,
       /^# 0 fixed, 0 fixed in test code, check that no bug is hidden, 1 needs you\./);
-    assert.match(report, /Before: failed 14 of 300; after: not proved/);
-    assert.match(report, /Gate: unknown/);
-    assert.match(report, /Gate unknown/);
-    assert.match(report, /Needs a human/);
-    assert.match(report, /Evidence: overlap/);
+    assert.match(report, /Before: failed 14 of 300/);
+    assert.match(report, /After: not proved/);
+    assert.match(report, /Gate: not run/);
+    assert.match(report, /^not published$/m);
+    assert.doesNotMatch(report, /Gate unknown/);
+    assert.match(report, /Outcome: needs human attention/);
+    assert.match(report, /Outcome: needs human attention/);
     assert.ok(report.includes('Crashes survived (resumes): 1.'));
     assert.doesNotMatch(report, /Outcome: fixed\./);
   } finally {
@@ -55,7 +57,7 @@ test('report identifies a passing test-only fix as needing bug review', async ()
     ledger.setFlakes('test-only', [{ name: 'flaky.test.js', failed: 1, total: 2 }]);
     ledger.setOutcome('test-only', 'flaky.test.js', 'fixed_in_test_code');
     const report = await readFile(await writeReport(ledger, 'test-only'), 'utf8');
-    assert.match(report, /Outcome: fixed in test code, check that no bug is hidden\./);
+    assert.match(report, /Outcome: fixed in test code; check for a hidden bug\./);
     assert.match(report, /0 fixed, 1 fixed in test code, check that no bug is hidden/);
   } finally {
     ledger.close();
@@ -78,7 +80,36 @@ test('report says no flakes were found when the detection ledger is empty', asyn
     const path = await writeReport(ledger, 'empty');
     const report = await readFile(path, 'utf8');
     assert.match(report, /^# No flakes were found\./);
-    assert.match(report, /healthy test: zero failures in 1 runs/);
+    assert.match(report, /1 stable tests had no failures/);
+  } finally {
+    ledger.close();
+    process.chdir(original);
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('report cuts cause to first sentence across line breaks and includes evidence and zero failures fact', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'coinflip-report-cause-'));
+  const original = process.cwd();
+  const ledger = new Ledger(join(directory, 'ledger.sqlite'));
+  try {
+    process.chdir(directory);
+    ledger.createRun('cause-test', '.', 'commit', false, 1, 2, {
+      kind: 'hunt', proveRuns: 300, startedAt: Date.now(),
+    });
+    ledger.setFlakes('cause-test', [{ name: 'broken.test.js :: complex', failed: 5, total: 300 }]);
+    ledger.setOutcome('cause-test', 'broken.test.js :: complex', 'needs_you');
+    ledger.setPhase('cause-test', {
+      testName: 'broken.test.js :: complex', phase: 'diagnose', state: 'completed',
+      attempts: 1, beforeCount: 5, afterCount: 0,
+      verdict: JSON.stringify({ diagnosis: { cause: 'First sentence.\nSecond sentence.', evidence: ['some evidence'] } }),
+      flags: [], model: 'none', durationMs: 1,
+    });
+    const report = await readFile(await writeReport(ledger, 'cause-test'), 'utf8');
+    assert.match(report, /Cause: First sentence\./);
+    assert.doesNotMatch(report, /Second sentence/);
+    assert.match(report, /Evidence: some evidence/);
+    assert.match(report, /Zero failures in 300 runs means a failure rate probably below 0\.01 \(95% confidence\), not zero\./);
   } finally {
     ledger.close();
     process.chdir(original);

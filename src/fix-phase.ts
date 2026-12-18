@@ -6,6 +6,7 @@ import type { HuntFlake, HuntPhaseContext } from './phase-common.js';
 import type { FixResult } from './fixer.js';
 import { stopRecordedWorker, workerRecordPath } from './worker-process.js';
 import { createWorktree, resetWorktree } from './worktrees.js';
+import { log } from './log.js';
 
 export async function fixPhase(
   context: HuntPhaseContext, flake: HuntFlake, attempt: number,
@@ -66,45 +67,102 @@ export async function fixPhase(
       `Suggested fix: ${diagnosis.diagnosis.suggestedFix}`,
       `Suspected bug file: ${diagnosis.diagnosis.file}`,
       `Previous rejection: ${previousReason || 'none'}`,
-      `Previous proof: ${failedProof.length} of ${previousProof.length} runs failed.`,
+      `Failure rates per condition: ${context.ledger.conditionCounts(context.id, flake.name)
+        .map((row) => `${row.profile}: failed ${row.failed} of ${row.total}`)
+        .join(', ') || 'none'}.`,
+      `Previous proof: failed ${failedProof.length} of ${previousProof.length} runs.`,
       `Failure message: ${failedProof[0]?.reason ?? 'none recorded'}`,
       `Previous diff:\n${oldDiff || 'none recorded'}`,
       attempt > 1 ? 'The same fix failed before; try a different cause.' : '',
-      'The bug may be in the code under test. Prefer fixing that code. Do not change any assertion. ' +
+      'The bug may be in the code under test. Prefer fixing that code. ' +
+      'Do not change any assertion. ' +
       'Keep every test. Do not skip tests, add retries, or change other files. Other tests may ' +
       'be flaky; they are not your job. Check only this test with the exact command: ' +
       `\`${command}\`. Do not create or delete files, use git, or run anything else.`,
     ].join('\n');
     await writeFile(briefPath, brief);
     const fixer = context.fixer ?? defaultFixer;
-    let result: FixResult;
+    const runRecord = context.ledger.getRun(context.id);
+    const workerModels = runRecord?.workerModels ?? [];
+    const exhausted = new Set(context.ledger.exhaustedModels(context.id));
+    const availableModels = workerModels.filter((model) => !exhausted.has(model));
+
+    let result: FixResult | undefined;
+    let selectedWorkerModel = '';
     const delays = [60_000, 120_000, 240_000, 480_000, 900_000];
-    let delayIndex = 0;
-    while (true) {
-      result = await fixer({ worktree: tree.path, briefPath, testName: flake.name, attempt });
-      if (result.status !== 'connection_lost') break;
-      if (delayIndex >= delays.length) {
-        phase.state = 'interrupted';
-        phase.verdict = 'connection lost; run can be resumed';
-        await save(context, phase, started);
-        throw new Error(`Worker connection lost; run ${context.id} can be resumed`);
+
+    if (workerModels.length === 0 || availableModels.length > 0) {
+      const modelsToTry = workerModels.length === 0 ? [''] : availableModels;
+      for (const model of modelsToTry) {
+        resetWorktree(tree);
+        let providerProfile: string | undefined;
+        let baseModel: string | undefined;
+        if (model) {
+          const slash = model.indexOf('/');
+          providerProfile = model.slice(0, slash);
+          baseModel = model.slice(slash + 1);
+        }
+        let delayIndex = 0;
+        let rateLimitCount = 0;
+        let modelResult: FixResult;
+        while (true) {
+          modelResult = await fixer({
+            worktree: tree.path, briefPath, testName: flake.name, attempt,
+            providerProfile, baseModel,
+          });
+          if (modelResult.status === 'connection_lost') {
+            if (delayIndex >= delays.length) {
+              phase.state = 'interrupted';
+              phase.verdict = 'connection lost; run can be resumed';
+              await save(context, phase, started);
+              throw new Error(`Worker connection lost; run ${context.id} can be resumed`);
+            }
+            const delay = delays[delayIndex++];
+            await (context.connectionDelay ?? ((milliseconds) =>
+              new Promise((done) => setTimeout(done, milliseconds))))(delay);
+            continue;
+          }
+          if (modelResult.status === 'rate_limited') {
+            if (rateLimitCount >= 10) {
+              break;
+            }
+            rateLimitCount++;
+            await (context.connectionDelay ?? ((milliseconds) =>
+              new Promise((done) => setTimeout(done, milliseconds))))(70_000);
+            continue;
+          }
+          break;
+        }
+        if (modelResult.status === 'usage_limit') {
+          if (model) {
+            await log(context.id, `worker model ${model} exhausted quota`);
+            context.ledger.addExhaustedModel(context.id, model);
+          }
+          continue;
+        }
+        if (modelResult.status === 'rate_limited') {
+          continue;
+        }
+        result = modelResult;
+        selectedWorkerModel = model;
+        break;
       }
-      const delay = delays[delayIndex++];
-      await (context.connectionDelay ?? ((milliseconds) =>
-        new Promise((done) => setTimeout(done, milliseconds))))(delay);
     }
-    if (result.status === 'usage_limit') {
+
+    if (!result) {
       phase.state = 'interrupted';
       phase.verdict = 'usage_limit';
       await save(context, phase, started);
       throw new Error(`Usage limit reached; run ${context.id} can be resumed`);
     }
+
     phase.state = result.changed && ['finished', 'failed'].includes(result.status)
       ? 'completed' : 'failed';
     if (result.output.includes('worker stopped early')) phase.flags = ['worker stopped early'];
     phase.finalText = result.finalText;
     phase.tokenUsage = result.tokenUsage;
     phase.modelRequests = result.modelRequests;
+    phase.workerModel = selectedWorkerModel;
     phase.verdict = result.status === 'finished' ? 'finished' :
       result.status === 'failed' && result.changed
         ? 'finished early, continuing to inspection' : result.status;

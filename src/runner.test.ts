@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -32,6 +32,7 @@ test('docker arguments pass the full run id, readonly mount and image', () => {
   assert.ok(args.some((arg) => arg.endsWith(':/coinflip/reporter.mjs:ro')));
   const nodeIndex = args.indexOf('node');
   assert.deepEqual(args.slice(nodeIndex + 2), [
+    'normal', '--test',
     '--test-reporter=/coinflip/reporter.mjs',
     '--test-reporter-destination=stdout',
     '--import=./test-helpers/isolate-env.js',
@@ -41,6 +42,55 @@ test('docker arguments pass the full run id, readonly mount and image', () => {
   ).slice(-2), ['a.test.js', 'b.test.js']);
   const customCpuArgs = dockerArgs('/workspace', 'n', 'r', 'node:test', [], [], 2.5);
   assert.equal(customCpuArgs[customCpuArgs.indexOf('--cpus') + 1], '2.5');
+});
+
+test('docker profiles set CPU, tmpfs, loader and seeded test order', () => {
+  const profiles = ['normal', 'low-cpu', 'disk-tmp', 'slow-disk', 'busy', 'order'] as const;
+  for (const profile of profiles) {
+    const args = dockerArgs('/work', 'n', 'r', 'node:test', ['a.test.js', 'b.test.js'],
+      [], 3, profile, 43);
+    assert.ok(args.includes(profile));
+    assert.equal(args.includes('--tmpfs'), !['disk-tmp', 'slow-disk'].includes(profile));
+    const cpus = args[args.indexOf('--cpus') + 1];
+    assert.equal(cpus, profile === 'low-cpu' ? '0.25' : '3');
+    assert.ok(args.some((arg) => arg.endsWith(':/coinflip/condition-load.js:ro')));
+    const files = args.slice(-2);
+    if (profile === 'order') assert.notDeepEqual(files, ['a.test.js', 'b.test.js']);
+    else assert.deepEqual(files, ['a.test.js', 'b.test.js']);
+  }
+});
+
+test('order profile discovers and deterministically shuffles test files', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'coinflip-order-'));
+  const { writeFile } = await import('node:fs/promises');
+  try {
+    await writeFile(join(directory, 'one.test.js'), '');
+    await writeFile(join(directory, 'two.test.js'), '');
+    await writeFile(join(directory, 'three.test.js'), '');
+    const first = dockerArgs(directory, 'n', 'r', 'node:test', [], [], 1, 'order', 43);
+    const second = dockerArgs(directory, 'n', 'r', 'node:test', [], [], 1, 'order', 43);
+    assert.deepEqual(first.slice(-3), second.slice(-3));
+    assert.notDeepEqual(first.slice(-3), ['one.test.js', 'three.test.js', 'two.test.js']);
+    assert.deepEqual(new Set(first.slice(-3)), new Set([
+      'one.test.js', 'two.test.js', 'three.test.js',
+    ]));
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('load wrapper keeps test exit status and stops the slow-disk worker', async () => {
+  const script = resolve('dist/condition-load.js');
+  const before = (await readdir(tmpdir())).filter((name) => name.startsWith('coinflip-load-'));
+  const child = spawn(process.execPath, [script, 'slow-disk', '-e',
+    "console.log('forwarded'); process.exit(7)"], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let stdout = '';
+  child.stdout?.on('data', (chunk: Buffer) => { stdout += chunk.toString(); });
+  const code = await new Promise<number | null>((done) => child.once('close', done));
+  const after = (await readdir(tmpdir())).filter((name) => name.startsWith('coinflip-load-'));
+  assert.equal(code, 7);
+  assert.equal(stdout, 'forwarded\n');
+  assert.deepEqual(after, before);
 });
 
 test('docker exit classification distinguishes test failures from infrastructure', () => {
@@ -191,7 +241,8 @@ test('CLI saves image and repeatable node/test-file options for resume', async (
     const args = [
       'run', '--target', target, '--batches', '1', '--batch-size', '1',
       '--run-id', runId, '--image', 'node:test-image', '--node-arg', '--import=./helper.js',
-      '--node-arg', '--conditions=development', '--test-file', 'a.test.js',
+      '--node-arg', '--conditions=development', '--conditions=normal,order',
+      '--test-file', 'a.test.js',
       '--test-file', 'b.test.js', '--iteration-timeout', '47.5', '--cpus', '2.25',
     ];
     const started = spawnCli(directory, env, args);
@@ -206,7 +257,8 @@ test('CLI saves image and repeatable node/test-file options for resume', async (
         kind: 'run', maxFlakes: 3, proveRuns: 300, image: 'node:test-image',
         nodeArgs: ['--import=./helper.js', '--conditions=development'],
         testFiles: ['a.test.js', 'b.test.js'], iterationTimeout: 47.5, cpus: 2.25,
-        publish: '', sonarProject: '',
+        publish: '', sonarProject: '', conditions: ['normal', 'order'],
+        workerModels: [],
         startedAt: ledger.getRun(runId)?.startedAt,
         activeMs: 0,
       });
@@ -255,6 +307,59 @@ test('CLI rejects invalid run ids with a one-line failure', async () => {
     assert.equal(code, 1);
     assert.match(stderr, /--run-id must match/);
     assert.doesNotMatch(stderr, /\nError:/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('CLI accepts equals options and reports unknown options as one line', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'coinflip-strict-cli-'));
+  const target = join(directory, 'target');
+  const { mkdir } = await import('node:fs/promises');
+  await mkdir(target);
+  try {
+    const accepted = spawnCli(directory, { ...process.env, COINFLIP_FAKE: '1' }, [
+      'run', `--target=${target}`, '--run-id=equals-options', '--batches=1',
+      '--batch-size=1', '--conditions=normal,order',
+    ]);
+    assert.equal(await new Promise<number | null>((done) => accepted.once('close', done)), 0);
+    const rejected = spawnCli(directory, { ...process.env, COINFLIP_FAKE: '1' }, [
+      'status', '--run-id=unknown-option', '--unexpected=value',
+    ]);
+    let stderr = '';
+    rejected.stderr?.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
+    assert.equal(await new Promise<number | null>((done) => rejected.once('close', done)), 1);
+    assert.equal(stderr.trim().split('\\n').length, 1);
+    assert.match(stderr, /unknown option/i);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('CLI run rejects hunt-only options and duplicate non-repeatable options', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'coinflip-cli-reject-'));
+  const target = join(directory, 'target');
+  const { mkdir } = await import('node:fs/promises');
+  await mkdir(target);
+  try {
+    for (const badArg of ['--worker-model=a/b', '--publish=a/b', '--sonar-project=proj', '--max-flakes=2', '--prove-runs=10', '--min-hours=1']) {
+      const rejected = spawnCli(directory, { ...process.env, COINFLIP_FAKE: '1' }, [
+        'run', '--target', target, '--run-id=rej', badArg,
+      ]);
+      let stderr = '';
+      rejected.stderr?.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
+      assert.equal(await new Promise<number | null>((done) => rejected.once('close', done)), 1);
+      assert.equal(stderr.trim().split('\\n').length, 1);
+      assert.match(stderr, /run does not accept hunt options/);
+    }
+
+    const dup = spawnCli(directory, { ...process.env, COINFLIP_FAKE: '1' }, [
+      'run', '--target', target, '--target', target, '--run-id=dup',
+    ]);
+    let dupStderr = '';
+    dup.stderr?.on('data', (chunk: Buffer) => { dupStderr += chunk.toString(); });
+    assert.equal(await new Promise<number | null>((done) => dup.once('close', done)), 1);
+    assert.equal(dupStderr.trim().split('\\n').length, 1);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

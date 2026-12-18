@@ -65,7 +65,7 @@ test('failure messages are retained with a bounded length and phases migrate saf
     testName: 'flaky', phase: 'inspect', state: 'rejected', attempts: 2,
     beforeCount: 3, afterCount: 1, verdict: 'cheating diff', flags: ['added sleep'],
     model: 'none', durationMs: 17, finalText: 'summary', tokenUsage: '{"total":4}',
-    modelRequests: 2,
+    modelRequests: 2, beforeTotal: 0, afterTotal: 0,
   });
   ledger.close();
   rmSync(directory, { recursive: true, force: true });

@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
+import type { ConditionProfile } from './conditions.js';
 
 export type Outcome = 'passed' | 'failed' | 'skipped' | 'infrastructure';
 export interface TestResult { name: string; outcome: Outcome; reason?: string }
@@ -16,6 +17,8 @@ export interface PhaseRecord {
   attempts: number;
   beforeCount: number;
   afterCount: number;
+  beforeTotal?: number;
+  afterTotal?: number;
   verdict: string;
   flags: string[];
   model: string;
@@ -24,6 +27,7 @@ export interface PhaseRecord {
   tokenUsage?: string;
   modelRequests?: number;
   commitId?: string;
+  workerModel?: string;
 }
 
 export interface RunRecord {
@@ -45,6 +49,8 @@ export interface RunRecord {
   cpus: number;
   publish?: string;
   sonarProject?: string;
+  conditions: ConditionProfile[];
+  workerModels: string[];
 }
 
 export class Ledger {
@@ -64,11 +70,16 @@ export class Ledger {
         node_args TEXT NOT NULL DEFAULT '[]', test_files TEXT NOT NULL DEFAULT '[]',
         iteration_timeout REAL NOT NULL DEFAULT 120, cpus REAL NOT NULL DEFAULT 1,
         publish TEXT NOT NULL DEFAULT '', sonar_project TEXT NOT NULL DEFAULT '',
+        conditions TEXT NOT NULL DEFAULT '["normal"]',
         started_at INTEGER NOT NULL DEFAULT 0, active_ms INTEGER NOT NULL DEFAULT 0,
         last_active_at INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS batches (
         run_id TEXT NOT NULL, batch_index INTEGER NOT NULL, PRIMARY KEY(run_id, batch_index)
+      );
+      CREATE TABLE IF NOT EXISTS batch_conditions (
+        run_id TEXT NOT NULL, batch_index INTEGER NOT NULL, profile TEXT NOT NULL,
+        seed INTEGER NOT NULL, PRIMARY KEY(run_id, batch_index)
       );
       CREATE TABLE IF NOT EXISTS proof_batches (
         run_id TEXT NOT NULL, test_name TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 1,
@@ -92,6 +103,7 @@ export class Ledger {
         run_id TEXT NOT NULL, test_name TEXT NOT NULL, phase TEXT NOT NULL,
         attempts INTEGER NOT NULL DEFAULT 1, state TEXT NOT NULL DEFAULT 'pending',
         before_count INTEGER NOT NULL DEFAULT 0, after_count INTEGER NOT NULL DEFAULT 0,
+        before_total INTEGER NOT NULL DEFAULT 0, after_total INTEGER NOT NULL DEFAULT 0,
         verdict TEXT NOT NULL DEFAULT '', flags TEXT NOT NULL DEFAULT '[]',
         model TEXT NOT NULL DEFAULT 'none', duration_ms INTEGER NOT NULL DEFAULT 0,
         commit_id TEXT NOT NULL DEFAULT '', final_text TEXT NOT NULL DEFAULT '',
@@ -117,6 +129,9 @@ export class Ledger {
         run_id TEXT NOT NULL, batch_index INTEGER NOT NULL, branch TEXT NOT NULL,
         iteration INTEGER NOT NULL, name TEXT NOT NULL, outcome TEXT NOT NULL, reason TEXT
       );
+      CREATE TABLE IF NOT EXISTS run_exhausted_models (
+        run_id TEXT NOT NULL, model TEXT NOT NULL, PRIMARY KEY(run_id, model)
+      );
     `);
     this.migratePhases();
     this.ensureColumn('runs', 'dirty', 'INTEGER NOT NULL DEFAULT 0');
@@ -130,6 +145,8 @@ export class Ledger {
     this.ensureColumn('runs', 'cpus', 'REAL NOT NULL DEFAULT 1');
     this.ensureColumn('runs', 'publish', "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn('runs', 'sonar_project', "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn('runs', 'conditions', "TEXT NOT NULL DEFAULT '[\"normal\"]'");
+    this.ensureColumn('runs', 'worker_models', "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn('runs', 'started_at', 'INTEGER NOT NULL DEFAULT 0');
     this.ensureColumn('runs', 'active_ms', 'INTEGER NOT NULL DEFAULT 0');
     this.ensureColumn('runs', 'last_active_at', 'INTEGER NOT NULL DEFAULT 0');
@@ -138,6 +155,9 @@ export class Ledger {
     this.ensureColumn('phases', 'final_text', "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn('phases', 'token_usage', "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn('phases', 'model_requests', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('phases', 'before_total', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('phases', 'after_total', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('phases', 'worker_model', "TEXT NOT NULL DEFAULT ''");
   }
 
   private migratePhases(): void {
@@ -190,19 +210,21 @@ export class Ledger {
       kind?: 'run' | 'hunt'; maxFlakes?: number; proveRuns?: number;
       image?: string; nodeArgs?: string[]; testFiles?: string[];
       iterationTimeout?: number; cpus?: number; publish?: string; sonarProject?: string;
-      startedAt?: number;
+      conditions?: ConditionProfile[]; workerModels?: string[]; startedAt?: number;
     } = {},
   ): void {
     this.db.prepare(`
       INSERT INTO runs(id,target,commit_id,dirty,batches,batch_size,kind,max_flakes,prove_runs,
-        image,node_args,test_files,iteration_timeout,cpus,publish,sonar_project,started_at,
-        last_active_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        image,node_args,test_files,iteration_timeout,cpus,publish,sonar_project,conditions,
+        worker_models,started_at,last_active_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     `).run(id, target, commitId, Number(dirty), batches, size,
       options.kind ?? 'run', options.maxFlakes ?? 3, options.proveRuns ?? 300,
       options.image ?? 'node:22-alpine', JSON.stringify(options.nodeArgs ?? []),
       JSON.stringify(options.testFiles ?? []), options.iterationTimeout ?? 120,
       options.cpus ?? 1, options.publish ?? '', options.sonarProject ?? '',
+      JSON.stringify(options.conditions ?? ['normal']),
+      JSON.stringify(options.workerModels ?? []),
       options.startedAt ?? Date.now(), options.startedAt ?? Date.now());
   }
 
@@ -212,16 +234,48 @@ export class Ledger {
         kind, max_flakes AS maxFlakes, prove_runs AS proveRuns, image,
         node_args AS nodeArgs, test_files AS testFiles,
         iteration_timeout AS iterationTimeout, cpus, publish, sonar_project AS sonarProject,
-        started_at AS startedAt, active_ms AS activeMs
+        conditions, worker_models AS workerModels, started_at AS startedAt, active_ms AS activeMs
       FROM runs WHERE id=?
-    `).get(id) as (Omit<RunRecord, 'dirty' | 'nodeArgs' | 'testFiles'> & {
-      dirty: number; nodeArgs: string; testFiles: string;
+    `).get(id) as (Omit<RunRecord, 'dirty' | 'nodeArgs' | 'testFiles' | 'conditions' |
+      'workerModels'> & {
+      dirty: number; nodeArgs: string; testFiles: string; conditions: string;
+      workerModels: string;
     }) | undefined;
     return row ? {
       ...row, dirty: Boolean(row.dirty),
       nodeArgs: JSON.parse(row.nodeArgs) as string[],
       testFiles: JSON.parse(row.testFiles) as string[],
+      conditions: JSON.parse(row.conditions) as ConditionProfile[],
+      workerModels: JSON.parse(row.workerModels) as string[],
     } : undefined;
+  }
+
+  batchCondition(
+    id: string, index: number,
+  ): { profile: ConditionProfile; seed: number } | undefined {
+    return this.db.prepare(`SELECT profile, seed FROM batch_conditions
+      WHERE run_id=? AND batch_index=?`).get(id, index) as
+      { profile: ConditionProfile; seed: number } | undefined;
+  }
+
+  setBatchCondition(id: string, index: number, profile: ConditionProfile, seed: number):
+    { profile: ConditionProfile; seed: number } {
+    this.db.prepare('INSERT OR IGNORE INTO batch_conditions VALUES(?,?,?,?)')
+      .run(id, index, profile, seed);
+    return this.batchCondition(id, index)!;
+  }
+
+  conditionCounts(id: string, testName?: string):
+    { name: string; profile: string; failed: number; total: number }[] {
+    return this.db.prepare(`SELECT results.name, batch_conditions.profile,
+      SUM(results.outcome='failed') AS failed, COUNT(*) AS total FROM results
+      JOIN batch_conditions ON batch_conditions.run_id=results.run_id AND
+        batch_conditions.batch_index=results.batch_index
+      WHERE results.run_id=? AND results.outcome IN ('passed','failed')
+      AND (? IS NULL OR results.name=?) GROUP BY results.name, batch_conditions.profile
+      ORDER BY results.name COLLATE BINARY, batch_conditions.profile COLLATE BINARY`)
+      .all(id, testName ?? null, testName ?? null) as
+      { name: string; profile: string; failed: number; total: number }[];
   }
 
   hasBatch(id: string, index: number): boolean {
@@ -264,6 +318,20 @@ export class Ledger {
       GROUP BY name HAVING SUM(outcome='failed')>0 AND SUM(outcome='passed')>0
       ORDER BY name COLLATE BINARY
     `).all(id) as { name: string; failed: number; total: number }[];
+  }
+
+  conditionDependent(id: string): { name: string; failed: number; total: number }[] {
+    return this.db.prepare(`WITH rates AS (
+      SELECT results.name, batch_conditions.profile,
+        SUM(results.outcome='failed') AS failed, COUNT(*) AS total
+      FROM results JOIN batch_conditions ON batch_conditions.run_id=results.run_id AND
+        batch_conditions.batch_index=results.batch_index
+      WHERE results.run_id=? AND results.outcome IN ('passed','failed')
+      GROUP BY results.name, batch_conditions.profile
+    ) SELECT name, SUM(failed) AS failed, SUM(total) AS total FROM rates GROUP BY name
+      HAVING COUNT(*)>1 AND SUM(failed=total AND failed>0)=1 AND
+        SUM(failed>0 AND failed<total)=0 ORDER BY name COLLATE BINARY`).all(id) as
+      { name: string; failed: number; total: number }[];
   }
 
   failures(id: string, name: string): string[] {
@@ -316,19 +384,23 @@ export class Ledger {
     this.db.prepare(`
       INSERT INTO phases
         (run_id,test_name,phase,attempts,state,before_count,after_count,verdict,flags,model,
-         duration_ms,commit_id,final_text,token_usage,model_requests)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+         duration_ms,commit_id,final_text,token_usage,model_requests,before_total,after_total,
+         worker_model)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(run_id,test_name,phase,attempts) DO UPDATE SET
         state=excluded.state, before_count=excluded.before_count,
         after_count=excluded.after_count, verdict=excluded.verdict,
         flags=excluded.flags, model=excluded.model, duration_ms=excluded.duration_ms,
         commit_id=excluded.commit_id, final_text=excluded.final_text,
-        token_usage=excluded.token_usage, model_requests=excluded.model_requests
+        token_usage=excluded.token_usage, model_requests=excluded.model_requests,
+        before_total=excluded.before_total, after_total=excluded.after_total,
+        worker_model=excluded.worker_model
     `).run(
       id, record.testName, record.phase, record.attempts, record.state,
       record.beforeCount, record.afterCount, record.verdict,
       JSON.stringify(record.flags), record.model, record.durationMs, record.commitId ?? '',
       record.finalText ?? '', record.tokenUsage ?? '', record.modelRequests ?? 0,
+      record.beforeTotal ?? 0, record.afterTotal ?? 0, record.workerModel ?? '',
     );
     this.recordActivity(id);
   }
@@ -373,12 +445,30 @@ export class Ledger {
       WHERE run_id=? ORDER BY slot`).all(id) as { name: string; failed: number; total: number }[];
   }
 
+  exhaustedModels(runId: string): string[] {
+    const rows = this.db.prepare(
+      'SELECT model FROM run_exhausted_models WHERE run_id = ?',
+    ).all(runId) as { model: string }[];
+    return rows.map((row) => row.model);
+  }
+
+  addExhaustedModel(runId: string, model: string): void {
+    this.db.prepare(
+      'INSERT OR IGNORE INTO run_exhausted_models(run_id, model) VALUES(?, ?)',
+    ).run(runId, model);
+  }
+
+  clearExhaustedModels(runId: string): void {
+    this.db.prepare('DELETE FROM run_exhausted_models WHERE run_id = ?').run(runId);
+  }
+
   phases(id: string): PhaseRecord[] {
     const rows = this.db.prepare(`
       SELECT test_name AS testName, phase, state, attempts,
         before_count AS beforeCount, after_count AS afterCount, verdict,
         flags, model, duration_ms AS durationMs, commit_id AS commitId,
-        final_text AS finalText, token_usage AS tokenUsage, model_requests AS modelRequests
+        final_text AS finalText, token_usage AS tokenUsage, model_requests AS modelRequests,
+        before_total AS beforeTotal, after_total AS afterTotal, worker_model AS workerModel
       FROM phases WHERE run_id=? ORDER BY test_name COLLATE BINARY, phase COLLATE BINARY, attempts
     `).all(id) as (Omit<PhaseRecord, 'flags'> & { flags: string })[];
     return rows.map((row) => {
@@ -387,6 +477,7 @@ export class Ledger {
       if (!phase.finalText) delete (phase as Partial<typeof phase>).finalText;
       if (!phase.tokenUsage) delete (phase as Partial<typeof phase>).tokenUsage;
       if (!phase.modelRequests) delete (phase as Partial<typeof phase>).modelRequests;
+      if (!phase.workerModel) delete (phase as Partial<typeof phase>).workerModel;
       return phase;
     });
   }
@@ -444,7 +535,7 @@ export class Ledger {
 
   reportStats(id: string): {
     startedAt: number; results: number; infrastructure: number; modelCalls: number;
-    tokens: number; elapsedMs: number;
+    tokens: number; inputTokens?: number; outputTokens?: number; elapsedMs: number;
   } {
     const run = this.getRun(id);
     const totals = this.db.prepare(`
@@ -466,9 +557,18 @@ export class Ledger {
         GROUP_CONCAT(token_usage, '|') AS usages FROM phases WHERE run_id=?
     `).get(id) as { calls: number; usages: string | null };
     let tokens = 0;
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let tokenUsageFound = false;
     for (const usage of model.usages?.split('|') ?? []) {
       try {
         const data = JSON.parse(usage) as Record<string, unknown>;
+        const turn = (data.turn ?? {}) as Record<string, unknown>;
+        if (typeof turn.input_tokens === 'number' || typeof turn.output_tokens === 'number') {
+          tokenUsageFound = true;
+          inputTokens += typeof turn.input_tokens === 'number' ? turn.input_tokens : 0;
+          outputTokens += typeof turn.output_tokens === 'number' ? turn.output_tokens : 0;
+        }
         const total = data.total_tokens ?? data.totalTokens ?? data.total;
         if (typeof total === 'number') {
           tokens += total;
@@ -484,6 +584,7 @@ export class Ledger {
     return {
       startedAt: run?.startedAt ?? 0, results: totals.results,
       infrastructure: totals.infrastructure ?? 0, modelCalls: model.calls, tokens,
+      ...(tokenUsageFound ? { inputTokens, outputTokens } : {}),
       elapsedMs: run?.startedAt ? Math.max(0, Date.now() - run.startedAt - this.resumeGaps(id)) : 0,
     };
   }
