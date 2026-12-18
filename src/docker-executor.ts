@@ -62,8 +62,10 @@ export class DockerExecutor implements Executor {
     runId: string,
     batch: number,
     iteration: number,
+    testFile?: string,
   ): Promise<TestResult[]> {
-    const files = await discoverTestFiles(target);
+    const discovered = await discoverTestFiles(target);
+    const files = testFile ? discovered.filter((file) => file === testFile) : discovered;
     if (files.length === 0) throw new Error('infrastructure:no Node test files found');
     const results: TestResult[] = [];
     for (const [fileIndex, file] of files.entries()) {

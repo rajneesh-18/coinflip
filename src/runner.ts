@@ -161,11 +161,16 @@ export async function runBatches(options: {
   executor: Executor;
   resume?: boolean;
   delay?: Delay;
+  runKind?: 'run' | 'hunt';
+  maxFlakes?: number;
+  proveRuns?: number;
 }): Promise<void> {
   const { id, target, batches, batchSize, ledger, executor } = options;
   const revision = getTargetRevision(target);
   if (!options.resume) {
-    ledger.createRun(id, target, revision.commitId, revision.dirty, batches, batchSize);
+    ledger.createRun(id, target, revision.commitId, revision.dirty, batches, batchSize, {
+      kind: options.runKind, maxFlakes: options.maxFlakes, proveRuns: options.proveRuns,
+    });
   }
   const run = ledger.getRun(id);
   if (!run) throw new Error(`Unknown run: ${ id }`);

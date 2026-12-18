@@ -17,6 +17,24 @@ Use `node dist/cli.js resume --run-id trial-1` to continue an interrupted run. T
 is `node:22-alpine`; select another image with `--image`. The target is mounted read-only and runs
 with networking disabled. The target must use Node's JUnit test reporter.
 
+## Repair hunts
+
+`coinflip hunt --target <dir> --run-id <id> [--batches N] [--batch-size N]
+[--max-flakes 3] [--prove-runs 300] [--image X]` first detects flakes, then diagnoses,
+repairs, inspects, and proves up to the configured number of flaky tests. Repair work happens in
+Git worktrees; the target checkout is not edited. Briefs and worker session data are kept under
+`.coinflip/work/<run-id>/`, outside those worktrees. A successful proof is committed on the repair
+branch before proof and is reset if proof fails. Set `GEMINI_API_KEY` in the environment to enable
+the Detective and model review. If no model is available, diagnosis uses an evidence-only brief and
+the review records that it was skipped. Tirion runs with a clean inherited environment and manages
+its own sandbox; Coinflip does not wrap its shell in an outer confinement. `status` includes phase
+records and verdicts.
+
+The repair workflow is intentionally separate from a quality gate: SonarQube, pull requests, and
+the morning report are not implemented in this slice. Model-based review is skipped when no API key
+is set or the model is unavailable.
+
+
 ## Crash recovery
 
 Each batch is committed transactionally to the ledger. Omega executes one batch per workflow
@@ -42,6 +60,6 @@ controls are `COINFLIP_FAKE=1`, `COINFLIP_EXECUTIONS=<path>` for an independent 
 
 ## Not built yet
 
-There is no distributed worker/coordinator, hosted service, agent-based repair, SonarQube
-integration, or pull-request automation. Docker behavior depends on the local Docker installation;
-this project does not manage Docker images or containers outside its own run labels.
+There is no distributed worker/coordinator, hosted service, SonarQube integration, or
+pull-request automation. Docker behavior depends on the local Docker installation; this project does
+not manage Docker images or containers outside its own run labels.

@@ -30,7 +30,11 @@ export function parseJUnit(xml: string, file = ''): TestResult[] {
     let outcome: TestResult['outcome'] = 'passed';
     if (/<(failure|error)\b/.test(body)) outcome = 'failed';
     else if (/<skipped\b/.test(body)) outcome = 'skipped';
-    return { name: names[index] ?? `${file} :: unnamed`, outcome };
+    const message = body.match(/<(?:failure|error)\b([^>]*)>/)?.[1] ?? '';
+    const detail = body.match(/<(?:failure|error)\b[^>]*>([\s\S]*?)<\/(?:failure|error)>/)?.[1] ?? '';
+    const reason = decodeXml(message.match(/\bmessage="([\s\S]*?)"/)?.[1] ?? detail)
+      .replace(/<[^>]*>/g, '').trim().slice(0, 2000);
+    return { name: names[index] ?? `${file} :: unnamed`, outcome, ...(reason ? { reason } : {}) };
   });
 }
 

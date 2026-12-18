@@ -49,11 +49,12 @@ test('failed half-way batch insert rolls back batch and prior results', () => {
 test('JUnit pass/fail/skipped nested and escaped', () => {
   const results = parseJUnit(
     '<testsuites><testsuite><testcase name="a&amp;b"/>' +
-    '<testcase name="nested"><failure/></testcase>' +
+    '<testcase name="nested"><failure message="expected&amp;actual">stack</failure></testcase>' +
     '<testcase name="skip"><skipped/></testcase></testsuite></testsuites>',
   );
   assert.deepEqual(results.map((result) => result.outcome), ['passed', 'failed', 'skipped']);
   assert.equal(results[0]?.name, 'a&b');
+  assert.equal(results[1]?.reason, 'expected&actual');
 });
 
 test('JUnit test identity includes file and nested describe names', () => {
@@ -69,3 +70,26 @@ test('JUnit test identity includes file and nested describe names', () => {
 test('malformed JUnit rejected', () => {
   assert.throws(() => parseJUnit('nonsense'));
 });
+
+test('failure messages are retained with a bounded length and phases migrate safely', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'ledger-phases-'));
+  const ledger = new Ledger(join(directory, 'x.db'));
+  ledger.createRun('r', '.', 'commit', false, 1, 1);
+  ledger.recordBatch('r', 0, [[{
+    name: 'flaky', outcome: 'failed', reason: 'x'.repeat(3000),
+  }]]);
+  assert.equal(ledger.failures('r', 'flaky')[0]?.length, 2000);
+  ledger.setPhase('r', {
+    testName: 'flaky', phase: 'inspect', state: 'rejected', attempts: 2,
+    beforeCount: 3, afterCount: 1, verdict: 'cheating diff', flags: ['added sleep'],
+    model: 'none', durationMs: 17,
+  });
+  assert.deepEqual(ledger.phases('r')[0], {
+    testName: 'flaky', phase: 'inspect', state: 'rejected', attempts: 2,
+    beforeCount: 3, afterCount: 1, verdict: 'cheating diff', flags: ['added sleep'],
+    model: 'none', durationMs: 17,
+  });
+  ledger.close();
+  rmSync(directory, { recursive: true, force: true });
+});
+

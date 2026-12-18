@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { Ledger } from './ledger.js';
 import { DockerExecutor, FakeExecutor } from './executor.js';
 import { runBatches } from './runner.js';
+import { runHunt } from './hunt.js';
 import { log } from './log.js';
 
 function argument(args: string[], key: string, fallback = ''): string {
@@ -33,7 +34,22 @@ async function main(): Promise<void> {
   validateRunId(id);
   const ledger = new Ledger(resolve('.coinflip/ledger.sqlite'));
   try {
-    if (command === 'run') {
+    if (command === 'hunt') {
+      const targetArgument = argument(args, '--target');
+      if (!targetArgument) throw new Error('--target is required');
+      const target = resolve(targetArgument);
+      if (!existsSync(target)) throw new Error(`Target does not exist: ${target}`);
+      const batches = positiveInteger(argument(args, '--batches', '1'), '--batches');
+      const batchSize = positiveInteger(argument(args, '--batch-size', '25'), '--batch-size');
+      const maxFlakes = positiveInteger(argument(args, '--max-flakes', '3'), '--max-flakes');
+      const proveRuns = positiveInteger(argument(args, '--prove-runs', '300'), '--prove-runs');
+      if (ledger.getRun(id)) throw new Error(`Run ${id} already exists; use resume`);
+      await log(id, 'hunt start');
+      await runHunt({
+        id, target, batches, batchSize, maxFlakes, proveRuns, ledger,
+        executor: makeExecutor(args),
+      });
+    } else if (command === 'run') {
       const targetArgument = argument(args, '--target');
       if (!targetArgument) throw new Error('--target is required');
       const target = resolve(targetArgument);
@@ -47,20 +63,31 @@ async function main(): Promise<void> {
     } else if (command === 'resume') {
       const run = ledger.getRun(id);
       if (!run) throw new Error(`Unknown run: ${id}`);
-      await runBatches({
-        id, target: run.target, batches: run.batches, batchSize: run.batchSize,
-        ledger, executor: makeExecutor(args), resume: true,
-      });
+      const executor = makeExecutor(args);
+      if (run.kind === 'hunt') {
+        await runHunt({
+          id, target: run.target, batches: run.batches, batchSize: run.batchSize,
+          maxFlakes: run.maxFlakes,
+          proveRuns: run.proveRuns,
+          ledger, executor, resume: true,
+        });
+      } else {
+        await runBatches({
+          id, target: run.target, batches: run.batches, batchSize: run.batchSize,
+          ledger, executor, resume: true,
+        });
+      }
     } else if (command === 'status') {
       const status = {
         run: ledger.getRun(id),
         progress: ledger.progress(id),
         flaky: ledger.flaky(id),
+        phases: ledger.phases(id),
         infrastructureFailures: ledger.progress(id).infrastructure,
       };
       console.log(JSON.stringify(status, null, 2));
     } else {
-      throw new Error('Usage: coinflip run|resume|status --run-id <id>');
+      throw new Error('Usage: coinflip run|hunt|resume|status --run-id <id>');
     }
   } finally {
     ledger.close();
