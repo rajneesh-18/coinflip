@@ -4,7 +4,9 @@ import { dirname } from 'node:path';
 
 export type Outcome = 'passed' | 'failed' | 'skipped' | 'infrastructure';
 export interface TestResult { name: string; outcome: Outcome; reason?: string }
-export type PhaseState = 'pending' | 'running' | 'completed' | 'rejected' | 'failed' | 'needs_you';
+export type PhaseState =
+  | 'pending' | 'running' | 'completed' | 'rejected' | 'failed' | 'interrupted';
+export type HuntOutcome = 'fixed' | 'needs_you' | 'pending';
 export interface PhaseRecord {
   testName: string;
   phase: string;
@@ -16,6 +18,7 @@ export interface PhaseRecord {
   flags: string[];
   model: string;
   durationMs: number;
+  commitId?: string;
 }
 
 export interface RunRecord {
@@ -67,18 +70,64 @@ export class Ledger {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS phases (
         run_id TEXT NOT NULL, test_name TEXT NOT NULL, phase TEXT NOT NULL,
-        state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+        attempts INTEGER NOT NULL DEFAULT 1, state TEXT NOT NULL DEFAULT 'pending',
         before_count INTEGER NOT NULL DEFAULT 0, after_count INTEGER NOT NULL DEFAULT 0,
         verdict TEXT NOT NULL DEFAULT '', flags TEXT NOT NULL DEFAULT '[]',
         model TEXT NOT NULL DEFAULT 'none', duration_ms INTEGER NOT NULL DEFAULT 0,
-        PRIMARY KEY(run_id, test_name, phase)
+        commit_id TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY(run_id, test_name, phase, attempts)
+      );
+      CREATE TABLE IF NOT EXISTS hunt_outcomes (
+        run_id TEXT NOT NULL, test_name TEXT NOT NULL, outcome TEXT NOT NULL DEFAULT 'pending',
+        PRIMARY KEY(run_id, test_name)
+      );
+      CREATE TABLE IF NOT EXISTS hunt_flakes (
+        run_id TEXT NOT NULL, slot INTEGER NOT NULL, test_name TEXT NOT NULL,
+        failed INTEGER NOT NULL, total INTEGER NOT NULL,
+        PRIMARY KEY(run_id, slot), UNIQUE(run_id, test_name)
+      );
+      CREATE TABLE IF NOT EXISTS hunt_detection (
+        run_id TEXT PRIMARY KEY
       );
     `);
+    this.migratePhases();
     this.ensureColumn('runs', 'dirty', 'INTEGER NOT NULL DEFAULT 0');
     this.ensureColumn('runs', 'kind', "TEXT NOT NULL DEFAULT 'run'");
     this.ensureColumn('runs', 'max_flakes', 'INTEGER NOT NULL DEFAULT 3');
     this.ensureColumn('runs', 'prove_runs', 'INTEGER NOT NULL DEFAULT 300');
     this.ensureColumn('results', 'reason', 'TEXT');
+  }
+
+  private migratePhases(): void {
+    const columns = this.db.prepare('PRAGMA table_info(phases)').all() as
+      { name: string; pk: number }[];
+    const hasAttemptKey = columns.some((column) => column.name === 'attempts' && column.pk > 0);
+    if (hasAttemptKey) return;
+    this.db.exec(`
+      BEGIN IMMEDIATE;
+      ALTER TABLE phases RENAME TO phases_legacy;
+      CREATE TABLE phases (
+        run_id TEXT NOT NULL, test_name TEXT NOT NULL, phase TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 1, state TEXT NOT NULL DEFAULT 'pending',
+        before_count INTEGER NOT NULL DEFAULT 0, after_count INTEGER NOT NULL DEFAULT 0,
+        verdict TEXT NOT NULL DEFAULT '', flags TEXT NOT NULL DEFAULT '[]',
+        model TEXT NOT NULL DEFAULT 'none', duration_ms INTEGER NOT NULL DEFAULT 0,
+        commit_id TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY(run_id, test_name, phase, attempts)
+      );
+      INSERT OR REPLACE INTO phases
+        (run_id,test_name,phase,attempts,state,before_count,after_count,verdict,
+         flags,model,duration_ms)
+        SELECT run_id,test_name,phase,MAX(attempts,1),
+          CASE WHEN state='needs_you' AND verdict LIKE '%usage_limit%' THEN 'interrupted'
+            WHEN state='needs_you' THEN 'failed' ELSE state END,
+          before_count,after_count,verdict,flags,model,duration_ms FROM phases_legacy;
+      INSERT OR IGNORE INTO hunt_outcomes(run_id,test_name,outcome)
+        SELECT run_id,test_name,'needs_you' FROM phases_legacy
+        WHERE state='needs_you' AND verdict NOT LIKE '%usage_limit%';
+      DROP TABLE phases_legacy;
+      COMMIT;
+    `);
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -192,27 +241,74 @@ export class Ledger {
 
   setPhase(id: string, record: PhaseRecord): void {
     this.db.prepare(`
-      INSERT INTO phases VALUES(?,?,?,?,?,?,?,?,?,?,?)
-      ON CONFLICT(run_id, test_name, phase) DO UPDATE SET
-        state=excluded.state, attempts=excluded.attempts,
-        before_count=excluded.before_count, after_count=excluded.after_count,
-        verdict=excluded.verdict, flags=excluded.flags, model=excluded.model,
-        duration_ms=excluded.duration_ms
+      INSERT INTO phases
+        (run_id,test_name,phase,attempts,state,before_count,after_count,verdict,flags,model,
+         duration_ms,commit_id)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(run_id,test_name,phase,attempts) DO UPDATE SET
+        state=excluded.state, before_count=excluded.before_count,
+        after_count=excluded.after_count, verdict=excluded.verdict,
+        flags=excluded.flags, model=excluded.model, duration_ms=excluded.duration_ms,
+        commit_id=excluded.commit_id
     `).run(
-      id, record.testName, record.phase, record.state, record.attempts,
+      id, record.testName, record.phase, record.attempts, record.state,
       record.beforeCount, record.afterCount, record.verdict,
-      JSON.stringify(record.flags), record.model, record.durationMs,
+      JSON.stringify(record.flags), record.model, record.durationMs, record.commitId ?? '',
     );
+  }
+
+  phase(id: string, testName: string, phase: string, attempt: number): PhaseRecord | undefined {
+    return this.phases(id).find((item) => item.testName === testName &&
+      item.phase === phase && item.attempts === attempt);
+  }
+
+  setOutcome(id: string, testName: string, outcome: HuntOutcome): void {
+    this.db.prepare(`INSERT INTO hunt_outcomes VALUES(?,?,?)
+      ON CONFLICT(run_id,test_name) DO UPDATE SET outcome=excluded.outcome`)
+      .run(id, testName, outcome);
+  }
+
+  outcome(id: string, testName: string): HuntOutcome {
+    const row = this.db.prepare('SELECT outcome FROM hunt_outcomes WHERE run_id=? AND test_name=?')
+      .get(id, testName) as { outcome: HuntOutcome } | undefined;
+    return row?.outcome ?? 'pending';
+  }
+
+  setFlakes(id: string, flakes: { name: string; failed: number; total: number }[]): void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('DELETE FROM hunt_flakes WHERE run_id=?').run(id);
+      this.db.prepare('INSERT OR IGNORE INTO hunt_detection VALUES(?)').run(id);
+      const insert = this.db.prepare('INSERT INTO hunt_flakes VALUES(?,?,?,?,?)');
+      flakes.forEach((flake, slot) => insert.run(id, slot, flake.name, flake.failed, flake.total));
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  hasSavedFlakes(id: string): boolean {
+    return Boolean(this.db.prepare('SELECT 1 FROM hunt_detection WHERE run_id=?').get(id));
+  }
+
+  savedFlakes(id: string): { name: string; failed: number; total: number }[] {
+    return this.db.prepare(`SELECT test_name AS name, failed, total FROM hunt_flakes
+      WHERE run_id=? ORDER BY slot`).all(id) as { name: string; failed: number; total: number }[];
   }
 
   phases(id: string): PhaseRecord[] {
     const rows = this.db.prepare(`
       SELECT test_name AS testName, phase, state, attempts,
         before_count AS beforeCount, after_count AS afterCount, verdict,
-        flags, model, duration_ms AS durationMs
-      FROM phases WHERE run_id=? ORDER BY test_name COLLATE BINARY, phase COLLATE BINARY
+        flags, model, duration_ms AS durationMs, commit_id AS commitId
+      FROM phases WHERE run_id=? ORDER BY test_name COLLATE BINARY, phase COLLATE BINARY, attempts
     `).all(id) as (Omit<PhaseRecord, 'flags'> & { flags: string })[];
-    return rows.map((row) => ({ ...row, flags: JSON.parse(row.flags) as string[] }));
+    return rows.map((row) => {
+      const phase = { ...row, flags: JSON.parse(row.flags) as string[] };
+      if (!phase.commitId) delete (phase as Partial<typeof phase>).commitId;
+      return phase;
+    });
   }
 
   progress(id: string): { batches: number; results: number; infrastructure: number } {

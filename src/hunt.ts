@@ -1,18 +1,17 @@
-import { readFile, writeFile, mkdir } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
-import { LocalSandbox } from '@future-agi/omega-core';
+import { resolve } from 'node:path';
+import { defineWorkflow, toolStep } from '@future-agi/omega-core';
+import type { ToolDefinition } from '@future-agi/omega-core';
 import type { Executor } from './executor.js';
-import type { Ledger, PhaseRecord } from './ledger.js';
-import { diagnose, type DiagnoseCall } from './detective.js';
-import { runFixer, type FixResult } from './fixer.js';
-import { log } from './log.js';
-import { proveFix } from './prove.js';
-import { geminiReview, getDiff, reviewDiff, type ModelReview } from './skeptic.js';
-import {
-  commitWorktree, createWorktree, inspectTarget, resetWorktree, targetRelativePath,
-  type WorktreeRecord,
-} from './worktrees.js';
+import type { Ledger } from './ledger.js';
+import { runCheckpointedWorkflow } from './workflow-runner.js';
 import { runBatches } from './runner.js';
+import { log } from './log.js';
+import {
+  diagnosePhase, fixPhase, inspectPhase, markExhausted,
+  provePhase, type HuntFlake, type HuntPhaseContext,
+} from './phases.js';
+import type { DiagnoseCall } from './detective.js';
+import type { ModelReview } from './skeptic.js';
 
 export interface HuntOptions {
   id: string;
@@ -26,196 +25,63 @@ export interface HuntOptions {
   executor: Executor;
   resume?: boolean;
   diagnoseCall?: DiagnoseCall;
-  fixer?: (input: {
-    worktree: string; briefPath: string; testName: string; attempt: number;
-  }) => Promise<FixResult>;
+  fixer?: HuntPhaseContext['fixer'];
   modelReview?: ModelReview;
+  beforePhase?: HuntPhaseContext['beforePhase'];
 }
 
-async function savePhase(
-  options: HuntOptions,
-  record: PhaseRecord,
-  started: number,
-): Promise<void> {
-  record.durationMs = Date.now() - started;
-  options.ledger.setPhase(options.id, record);
-  await log(options.id, `${record.testName} ${record.phase} ${record.state} ` +
-    `attempt=${record.attempts} verdict=${record.verdict} model=${record.model} ` +
-    `duration_ms=${record.durationMs}`);
+interface PhaseInput {
+  [key: string]: number | string;
+  slot: number;
+  phase: string;
+  attempt: number;
 }
 
-function phase(testName: string, name: string, attempts: number): PhaseRecord {
+function phaseTool(
+  context: HuntPhaseContext,
+  flakes: HuntFlake[],
+): ToolDefinition<PhaseInput, { done: boolean }> {
   return {
-    testName, phase: name, state: 'running', attempts, beforeCount: 0, afterCount: 0,
-    verdict: '', flags: [], model: 'none', durationMs: 0,
+    name: 'coinflip_hunt_phase',
+    description: 'Run one idempotent checkpointed hunt phase.',
+    inputSchema: {
+      type: 'object', properties: {
+        slot: { type: 'integer' }, phase: { type: 'string' }, attempt: { type: 'integer' },
+      }, required: ['slot', 'phase', 'attempt'],
+    },
+    annotations: { idempotent: true },
+    execute: async ({ slot, phase, attempt }) => {
+      const flake = flakes[slot];
+      if (!flake || context.ledger.outcome(context.id, flake.name) === 'fixed') {
+        return { done: true };
+      }
+      if (phase === 'diagnose') await diagnosePhase(context, flake, attempt);
+      if (phase === 'fix') await fixPhase(context, flake, attempt);
+      if (phase === 'inspect') await inspectPhase(context, flake, attempt);
+      if (phase === 'prove') await provePhase(context, flake, attempt);
+      return { done: true };
+    },
   };
 }
 
-function slugTest(testName: string): string {
-  return testName.replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 64) || 'test';
-}
-
-function sourcePath(testName: string): string {
-  return testName.split(' :: ')[0] ?? testName;
-}
-
-async function createDefaultFixer(input: {
-  worktree: string; briefPath: string;
-}): Promise<FixResult> {
-  const sandbox = new LocalSandbox({
-    // Tirion applies its own sandbox; an outer shell sandbox would block its settings and network.
-    mode: 'local', root: input.worktree, confineShell: 'off', inheritEnv: false,
-  });
-  try {
-    return await runFixer({
-      runId: input.briefPath.split('/').at(-2) ?? 'hunt',
-      worktree: input.worktree, briefPath: input.briefPath,
-      timeoutSeconds: 900,
-      changed: async () => (await getDiff(input.worktree)).length > 0,
-      sandbox,
-    });
-  } finally {
-    await sandbox.dispose();
+function huntWorkflow(maxFlakes: number, tool: ToolDefinition) {
+  const steps = [];
+  for (let slot = 0; slot < maxFlakes; slot += 1) {
+    steps.push(toolStep(`hunt-${slot}-diagnose`, tool, {
+      arguments: { slot, phase: 'diagnose', attempt: 1 },
+    }));
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      for (const phase of ['fix', 'inspect', 'prove']) {
+        steps.push(toolStep(`hunt-${slot}-${phase}-${attempt}`, tool, {
+          arguments: { slot, phase, attempt },
+        }));
+      }
+    }
   }
-}
-
-async function processFlake(options: HuntOptions, flake: {
-  name: string; failed: number; total: number;
-}, originalFlakes: Set<string>): Promise<void> {
-  const prior = options.ledger.phases(options.id).filter((item) => item.testName === flake.name);
-  if (prior.some((item) => item.phase === 'prove' && item.state === 'completed') ||
-    prior.some((item) => item.state === 'needs_you' && item.verdict !== 'usage_limit')) return;
-  const priorAttempt = Math.max(0, ...prior.filter((item) => item.phase === 'fix')
-    .map((item) => item.attempts));
-  const started = Date.now();
-  const diagnosePhase = phase(flake.name, 'diagnose', 1);
-  options.ledger.setPhase(options.id, diagnosePhase);
-  await log(options.id, `${flake.name} diagnose running`);
-  const testFile = sourcePath(flake.name);
-  const source = await readFile(resolve(options.target, testFile), 'utf8').catch(() => '');
-  const diagnosisInput = {
-    testIdentity: flake.name, failureCount: flake.failed, totalRuns: flake.total,
-    failureMessages: options.ledger.failures(options.id, flake.name), testSource: source,
-  };
-  const savedDiagnosis = prior.find((item) =>
-    item.phase === 'diagnose' && item.state === 'completed');
-  let diagnosis: Awaited<ReturnType<typeof diagnose>>;
-  if (savedDiagnosis?.verdict.startsWith('{')) {
-    diagnosis = JSON.parse(savedDiagnosis.verdict) as Awaited<ReturnType<typeof diagnose>>;
-  } else if (options.diagnoseCall) {
-    diagnosis = await diagnose(diagnosisInput, options.diagnoseCall);
-  } else {
-    diagnosis = await diagnose(diagnosisInput);
-  }
-  diagnosePhase.state = 'completed';
-  diagnosePhase.beforeCount = flake.failed;
-  diagnosePhase.model = diagnosis.model;
-  diagnosePhase.verdict = JSON.stringify(diagnosis);
-  await savePhase(options, diagnosePhase, started);
-
-  let worktree: WorktreeRecord;
-  try {
-    const recordedCommit = options.ledger.getRun(options.id)?.commitId;
-    worktree = createWorktree({
-      target: options.target, runId: options.id, testName: flake.name,
-      ...(recordedCommit ? { commitId: recordedCommit } : {}),
-    });
-  } catch (error) {
-    const record = phase(flake.name, 'fix', 0);
-    record.state = 'needs_you';
-    record.verdict = error instanceof Error ? error.message : String(error);
-    await savePhase(options, record, Date.now());
-    return;
-  }
-  let rejection = '';
-  for (let attempt = priorAttempt + 1; attempt <= 3; attempt += 1) {
-    if (attempt > 1) resetWorktree(worktree);
-    const fixPhase = phase(flake.name, 'fix', attempt);
-    options.ledger.setPhase(options.id, fixPhase);
-    await log(options.id, `${flake.name} fix running attempt=${attempt}`);
-    const fixStarted = Date.now();
-    const briefPath = resolve('.coinflip', 'work', options.id, `${attempt}-${slugTest(flake.name)}.md`);
-    await mkdir(dirname(briefPath), { recursive: true });
-    await writeFile(briefPath, [
-      `Repair flaky test ${flake.name}.`,
-      `Diagnosis: ${diagnosis.diagnosis.cause}`,
-      `Evidence: ${diagnosis.diagnosis.evidence.join('; ')}`,
-      `Suggested fix: ${diagnosis.diagnosis.suggestedFix}`,
-      `Previous rejection: ${rejection || 'none'}`,
-      'Preserve test coverage and make the smallest safe change.',
-    ].join('\n'));
-    const fixer = options.fixer ?? createDefaultFixer;
-    let fixed = await fixer({ worktree: worktree.path, briefPath, testName: flake.name, attempt });
-    if (fixed.status === 'connection_lost') {
-      fixed = await fixer({ worktree: worktree.path, briefPath, testName: flake.name, attempt });
-    }
-    fixPhase.state = fixed.status === 'finished' ? 'completed' :
-      fixed.status === 'usage_limit' ? 'needs_you' : 'failed';
-    fixPhase.verdict = fixed.status;
-    await savePhase(options, fixPhase, fixStarted);
-    if (fixed.status === 'usage_limit') {
-      fixPhase.state = 'needs_you';
-      fixPhase.verdict = 'usage_limit; run can be resumed';
-      await savePhase(options, fixPhase, fixStarted);
-      throw new Error(`Usage limit reached; run ${options.id} can be resumed`);
-    }
-    if (!fixed.changed) {
-      rejection = 'Fixer failed or produced an empty diff.';
-      continue;
-    }
-    const inspectStarted = Date.now();
-    const inspectPhase = phase(flake.name, 'inspect', attempt);
-    options.ledger.setPhase(options.id, inspectPhase);
-    await log(options.id, `${flake.name} inspect running attempt=${attempt}`);
-    const targetPrefix = targetRelativePath(options.target, worktree.repository);
-    const allowedDirectory = targetPrefix;
-    const review = await reviewDiff(
-      await getDiff(worktree.path), allowedDirectory,
-      options.modelReview ?? (process.env.GEMINI_API_KEY ? geminiReview : undefined), source,
-    );
-    inspectPhase.state = review.verdict === 'accept' ? 'completed' : 'rejected';
-    inspectPhase.verdict = review.reason;
-    inspectPhase.flags = review.flags;
-    inspectPhase.model = review.model;
-    await savePhase(options, inspectPhase, inspectStarted);
-    if (review.verdict === 'reject') {
-      rejection = review.reason;
-      continue;
-    }
-    const commitId = commitWorktree(worktree, `Repair flaky test ${flake.name}`);
-    fixPhase.verdict = `finished:${commitId}`;
-    options.ledger.setPhase(options.id, fixPhase);
-    const proofStarted = Date.now();
-    const proofPhase = phase(flake.name, 'prove', attempt);
-    options.ledger.setPhase(options.id, proofPhase);
-    await log(options.id, `${flake.name} prove running attempt=${attempt}`);
-    const proof = await proveFix({
-      id: options.id, attempt, testName: flake.name,
-      testFile: [targetRelativePath(options.target, worktree.repository), testFile]
-        .filter(Boolean).join('/'),
-      target: worktree.path,
-      proveRuns: options.proveRuns, batchSize: options.batchSize, ledger: options.ledger,
-      executor: options.executor, originalFlakes,
-    });
-    proofPhase.state = proof.passed ? 'completed' : 'failed';
-    proofPhase.beforeCount = proof.beforeCount;
-    proofPhase.afterCount = proof.afterCount;
-    proofPhase.verdict = proof.reason;
-    await savePhase(options, proofPhase, proofStarted);
-    if (proof.passed) {
-      return;
-    }
-    rejection = proof.reason;
-    resetWorktree(worktree);
-  }
-  const needsYou = phase(flake.name, 'fix', 3);
-  needsYou.state = 'needs_you';
-  needsYou.verdict = rejection || 'three attempts exhausted';
-  await savePhase(options, needsYou, Date.now());
+  return defineWorkflow({ name: 'Coinflip hunt', steps });
 }
 
 export async function runHunt(options: HuntOptions): Promise<void> {
-  inspectTarget(options.target);
   if (!options.resume) {
     await runBatches({
       id: options.id, target: options.target, batches: options.batches,
@@ -229,7 +95,38 @@ export async function runHunt(options: HuntOptions): Promise<void> {
       resume: true,
     });
   }
-  const flaky = options.ledger.flaky(options.id).slice(0, options.maxFlakes);
-  const originalFlakes = new Set(options.ledger.flaky(options.id).map((item) => item.name));
-  for (const item of flaky) await processFlake(options, item, originalFlakes);
+  if (!options.ledger.hasSavedFlakes(options.id)) {
+    const detected = options.ledger.flaky(options.id).slice(0, options.maxFlakes);
+    options.ledger.setFlakes(options.id, detected);
+  }
+  const flakes = options.ledger.savedFlakes(options.id);
+  for (const flake of flakes) {
+    if (options.ledger.outcome(options.id, flake.name) === 'pending') {
+      options.ledger.setOutcome(options.id, flake.name, 'pending');
+    }
+  }
+  const context: HuntPhaseContext = {
+    id: options.id, target: options.target, batchSize: options.batchSize,
+    proveRuns: options.proveRuns, ledger: options.ledger, executor: options.executor,
+    ...(options.diagnoseCall ? { diagnoseCall: options.diagnoseCall } : {}),
+    ...(options.fixer ? { fixer: options.fixer } : {}),
+    ...(options.modelReview ? { modelReview: options.modelReview } : {}),
+    ...(options.beforePhase ? { beforePhase: options.beforePhase } : {}),
+  };
+  const tool = phaseTool(context, flakes);
+  const workflow = huntWorkflow(options.maxFlakes, tool);
+  const steps = options.maxFlakes * 13;
+  await runCheckpointedWorkflow({
+    id: options.id, checkpointPath: resolve('.coinflip', `${options.id}.hunt.checkpoint`),
+    steps, tools: [tool], workflow: workflow.workflow, resume: Boolean(options.resume),
+    restartOnResumeFailure: true,
+  });
+  for (const flake of flakes) {
+    if (options.ledger.outcome(options.id, flake.name) === 'fixed') continue;
+    const final = options.ledger.phase(options.id, flake.name, 'prove', 3) ??
+      options.ledger.phase(options.id, flake.name, 'inspect', 3) ??
+      options.ledger.phase(options.id, flake.name, 'fix', 3);
+    if (final && ['failed', 'rejected'].includes(final.state)) markExhausted(context, flake);
+  }
+  await log(options.id, 'hunt finish');
 }

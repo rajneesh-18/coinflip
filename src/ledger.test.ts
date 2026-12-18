@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import { strict as assert } from 'node:assert';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -91,5 +92,36 @@ test('failure messages are retained with a bounded length and phases migrate saf
   });
   ledger.close();
   rmSync(directory, { recursive: true, force: true });
+});
+
+test('legacy phase rows migrate to attempt keys and hunt outcomes', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'ledger-migration-'));
+  const path = join(directory, 'x.db');
+  const old = new DatabaseSync(path);
+  old.exec(`CREATE TABLE phases (
+    run_id TEXT NOT NULL, test_name TEXT NOT NULL, phase TEXT NOT NULL,
+    state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+    before_count INTEGER NOT NULL DEFAULT 0, after_count INTEGER NOT NULL DEFAULT 0,
+    verdict TEXT NOT NULL DEFAULT '', flags TEXT NOT NULL DEFAULT '[]',
+    model TEXT NOT NULL DEFAULT 'none', duration_ms INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(run_id,test_name,phase)
+  );
+  INSERT INTO phases VALUES(
+    'r','flaky','fix','needs_you',3,2,0,'three attempts exhausted','[]','none',9
+  );`);
+  old.close();
+  const ledger = new Ledger(path);
+  try {
+    assert.equal(ledger.phase('r', 'flaky', 'fix', 3)?.state, 'failed');
+    assert.equal(ledger.outcome('r', 'flaky'), 'needs_you');
+    ledger.setPhase('r', {
+      testName: 'flaky', phase: 'fix', state: 'running', attempts: 4,
+      beforeCount: 0, afterCount: 0, verdict: '', flags: [], model: 'none', durationMs: 0,
+    });
+    assert.equal(ledger.phase('r', 'flaky', 'fix', 4)?.state, 'running');
+  } finally {
+    ledger.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 

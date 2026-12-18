@@ -38,7 +38,7 @@ function slug(value: string): string {
 }
 
 export function createWorktree(options: {
-  target: string; runId: string; testName: string; commitId?: string;
+  target: string; runId: string; testName: string; commitId?: string; preserveExisting?: boolean;
 }): WorktreeRecord {
   const target = resolve(options.target);
   const info = inspectTarget(target);
@@ -54,16 +54,20 @@ export function createWorktree(options: {
       throw new Error('existing repair worktree has an unexpected branch');
     }
     const record = { path, repository: info.repository, commitId, branch };
-    resetWorktree(record);
+    if (!options.preserveExisting) resetWorktree(record);
     return record;
   }
   try {
-    git(['worktree', 'add', '--branch', branch, path, commitId], info.repository);
+    git(['worktree', 'add', '-b', branch, path, commitId], info.repository);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     throw new Error(`could not create repair worktree: ${message}`);
   }
   return { path, repository: info.repository, commitId, branch };
+}
+
+export function worktreeHead(record: WorktreeRecord): string {
+  return git(['rev-parse', 'HEAD'], record.path);
 }
 
 export function resetWorktree(record: WorktreeRecord): void {

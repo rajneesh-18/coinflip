@@ -1,6 +1,7 @@
 import type { Executor } from './executor.js';
 import type { Ledger, TestResult } from './ledger.js';
 import { log } from './log.js';
+import { retryBatch } from './retry.js';
 
 export interface ProofResult {
   passed: boolean;
@@ -41,27 +42,38 @@ export async function proveFix(options: {
     }
     const remaining = options.proveRuns - realRuns;
     const size = Math.min(options.batchSize, remaining);
-    let results: TestResult[][] = [];
-    for (let retry = 0; retry < 5; retry += 1) {
-      results = [];
-      for (let iteration = 0; iteration < size; iteration += 1) {
-        try {
-          const all = await options.executor.execute(
-            options.target, options.id, batch, iteration, options.testFile,
-          );
-          results.push(all.filter((item) => item.name.startsWith(`${options.testFile} ::`)));
-        } catch (error) {
-          const reason = error instanceof Error ? error.message : String(error);
-          results.push([{ name: '__infrastructure__', outcome: 'infrastructure', reason }]);
+    const results = await retryBatch({
+      delay: (milliseconds) => new Promise((done) => setTimeout(done, milliseconds)),
+      onRetry: async (retry) => {
+        await writeLog(options.id, `prove infrastructure retry ${retry} for batch ${batch}`);
+      },
+      execute: async () => {
+        const items: TestResult[][] = [];
+        for (let iteration = 0; iteration < size; iteration += 1) {
+          try {
+            const all = await options.executor.execute(
+              options.target, options.id, batch, iteration, options.testFile,
+            );
+            const separator = options.testName.indexOf(' :: ');
+            const identity = separator < 0
+              ? options.testName
+              : options.testName.slice(separator);
+            items.push(all.filter((item) =>
+              item.name.startsWith(`${options.testFile} ::`)).map((item) =>
+              item.name.endsWith(identity) ? { ...item, name: options.testName } : item));
+          } catch (error) {
+            const reason = error instanceof Error ? error.message : String(error);
+            items.push([{ name: '__infrastructure__', outcome: 'infrastructure', reason }]);
+          }
         }
-      }
-      const allInfra = results.every((items) => items.length > 0 &&
-        items.every((item) => item.outcome === 'infrastructure'));
-      if (!allInfra) break;
-      await writeLog(options.id, `prove infrastructure retry ${retry + 1} for batch ${batch}`);
-      if (retry === 4) throw new Error('Proof infrastructure failed; run can be resumed');
-      await new Promise((done) => setTimeout(done, 1_000 * 2 ** retry));
-    }
+        return items;
+      },
+      allInfrastructure: (items) => items.every((iteration) => iteration.length > 0 &&
+        iteration.every((item) => item.outcome === 'infrastructure')),
+    }).catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(`Proof infrastructure failed; run can be resumed: ${message}`);
+    });
     options.ledger.recordProofBatch(
       options.id, options.testName, options.attempt ?? 1, batch, results,
     );
