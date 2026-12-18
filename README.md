@@ -2,35 +2,47 @@
 
 Your tests shouldn't be one.
 
-Flaky tests pass on some iterations and fail on others without code changes. Coinflip runs the test suite repeatedly overnight, detects intermittent failures, diagnoses causes, repairs code in worktrees, and proves fixes. Pull requests with proven fixes, quality gate reports, and run reports wait in the morning.
+Flaky tests pass on some iterations and fail on others without code changes. Coinflip runs the test
+suite repeatedly overnight, detects intermittent failures, diagnoses causes, repairs code in worktrees,
+and proves fixes. Pull requests with proven fixes, quality gate reports, and run reports wait in
+the morning.
 
 ## How it works
 
-1. Detect: Docker runs the test suite in batches across condition profiles, identifying tests that fail intermittently while excluding infrastructure errors.
-2. Diagnose: The Detective inspects failing tests and test output to produce a diagnosis, cause, and evidence brief.
+1. Detect: Docker runs the test suite in batches across condition profiles, identifying tests that fail
+   intermittently while excluding infrastructure errors.
+2. Diagnose: The Detective inspects failing tests and test output to produce a diagnosis, cause, and
+   evidence brief.
 3. Fix: Fixer (= Tirion) reads the brief and applies a code repair inside a Git worktree.
-4. Inspect: The Skeptic reviews the fix against integrity rules, checking for assertion changes, test skipping, or hidden failures.
+4. Inspect: The Skeptic reviews the fix against integrity rules, checking for assertion changes, test
+   skipping, or hidden failures.
 5. Prove: Docker runs the proved test suite for the configured proof runs to verify zero failures.
-6. Publish: The publisher creates a Git branch, pushes it, and opens a GitHub pull request with detailed results.
-7. Gate: SonarQube Cloud analyzes the pull request commit and evaluates the quality gate status.
+6. Publish: The publisher creates a Git branch, pushes it, and opens a GitHub pull request with
+   detailed results.
+7. SonarQube Quality Gate: SonarQube Cloud analyzes the pull request commit and evaluates the
+   quality gate status.
 8. Report: Coinflip writes a markdown report summarizing test outcomes, metrics, and statistics.
 
 Agents never merge.
 
 ## Quick start
 
-Requires Node.js 22.18+, Docker, Tirion signed in, optional GEMINI_API_KEY, and gh only for --publish. Install dependencies with `npm install` and build with `npm run build`.
+Requires Node.js 22.18+, Docker, Tirion signed in, optional `GEMINI_API_KEY` (used for AI worker
+models in analysis and inspection; without it, model reviews are skipped), and `gh` only for
+`--publish` (note that `--publish` and `--sonar-project` must be given together). Install
+dependencies with `npm install` and build with `npm run build`.
 
-Run the following commands on demo/planted-flakes:
+Run the following commands on `demo/planted-flakes`:
 
 ```sh
 node dist/cli.js run --target ./demo/planted-flakes --batches 4 --batch-size 10 --run-id trial-1
 node dist/cli.js hunt --target ./demo/planted-flakes --batches 4 --batch-size 10 --run-id hunt-1
 node dist/cli.js status --run-id trial-1
-node dist/cli.js report --run-id trial-1
+node dist/cli.js report --run-id hunt-1
 ```
 
-The four flaky tests in demo/planted-flakes were planted for the demo.
+The four flaky tests in `demo/planted-flakes` were planted for the demo. Worker models can be
+configured with options such as `--worker-model google/gemini-3.5-flash-lite`.
 
 ## Hunt options and test conditions
 
@@ -51,9 +63,9 @@ The four flaky tests in demo/planted-flakes were planted for the demo.
 | `--conditions` | string | `normal` | Comma-separated condition profiles. |
 | `--node-arg` | string | none | Additional arguments for Node.js (multiple). |
 | `--test-file` | string | none | Specific test file relative to target (multiple). |
-| `--worker-model` | string | none | Worker model in provider/model format (multiple). |
-| `--publish` | string | none | GitHub repository for pull requests (`owner/repo`). |
-| `--sonar-project` | string | none | SonarQube project key. |
+| `--worker-model` | string | none | Worker model in provider/model format (multiple, e.g. `--worker-model google/gemini-3.5-flash-lite`). |
+| `--publish` | string | none | GitHub repository for pull requests (`owner/repo`; requires `--sonar-project`). |
+| `--sonar-project` | string | none | SonarQube project key (requires `--publish`). |
 
 ### Test conditions
 
@@ -61,23 +73,46 @@ The four flaky tests in demo/planted-flakes were planted for the demo.
 |---|---|
 | `normal` | Standard resource limits and tmpfs `/tmp`. |
 | `low-cpu` | Restricted CPU limit (`0.25`), tmpfs `/tmp`, doubled timeout. |
-| `disk-tmp` | Persistent disk temp directory without tmpfs. |
-| `slow-disk` | Persistent disk temp directory, doubled timeout. |
-| `busy` | Background CPU and memory load, tmpfs `/tmp`, doubled timeout. |
+| `disk-tmp` | `/tmp` on the container's disk, without background load. |
+| `slow-disk` | Uses the container's disk for `/tmp` and has a background process that keeps writing and syncing files there, doubled timeout. |
+| `busy` | Runs two background CPU burners, no memory load, tmpfs `/tmp`, doubled timeout. |
 | `order` | Randomized test file order using seeded shuffle, tmpfs `/tmp`. |
 
 ## What it refuses to do
 
-The Skeptic rejects repairs that weaken or change what tests check, hide failures, remove randomness, load, or delays from tests so races are no longer seen, add skipped, todo, or only annotations, delete tests, or alter assertions. Test-only fixes (modifying test files instead of code under test) are flagged for human review as fixed in test code with a warning to check for a hidden bug. Proof requires zero failures across the configured proof runs. Zero failures in N runs means a failure rate probably below 3/N at 95% confidence, not absolute zero.
+The Skeptic rejects repairs that weaken or change what tests check, hide failures, remove
+randomness, load, or delays from tests so races are no longer seen, add skipped, todo, or only
+annotations, delete tests, or alter assertions. On the first attempt, a fix that changes only test
+code is rejected. On later attempts it may pass, but it is reported as "fixed in test code; check for
+a hidden bug", never as plainly fixed. Proof requires zero failures across the configured proof
+runs. Zero failures in N runs means a failure rate probably below 3/N at 95% confidence, not absolute
+zero.
 
-## Crash recovery
+## Crash recovery and monitoring
 
-Each test batch is committed transactionally to the SQLite ledger. Workflow checkpoints are saved atomically after each step to record progress. On resume, Coinflip verifies the target's commit and clean state against run creation. If a crash occurs after a ledger commit but before a checkpoint, the ledger prevents duplicate work. Hunt resume checks recorded Fixer worker PIDs and start times before terminating them safely. Worktrees are reset and reused PIDs are never signaled during recovery. Ledger records for completed phases and proof batches prevent repeating finished work. Crashes during workflow execution resume from the last saved checkpoint.
+Each test batch is committed transactionally to the SQLite ledger. Workflow checkpoints are saved
+atomically after each step to record progress. On resume, Coinflip verifies the target's commit and
+clean state against run creation. If a crash occurs after a ledger commit but before a checkpoint,
+the ledger prevents duplicate work. Hunt resume checks recorded Fixer worker PIDs and start times
+before terminating them safely. Worktrees are reset and reused PIDs are never signaled during
+recovery. Ledger records for completed phases and proof batches prevent repeating finished work.
+Crashes during workflow execution resume from the last saved checkpoint.
+
+When `--min-hours` is used, after the repairs, the original and the repaired branches are tested
+again and again until that many hours have passed since the start. If a repaired test fails again
+during monitoring, the report states `Outcome: failed again while monitoring, needs human attention`,
+along with monitoring run statistics.
 
 ## Limits
 
-Only Node's built-in test runner is supported. No network access is permitted inside test containers (`--network none`). Proof is statistical rather than absolute. Model limits or quota exhaustion can stop a run, which can then be resumed.
+Only Node's built-in test runner is supported. No network access is permitted inside test containers
+(`--network none`). Proof is statistical rather than absolute. When a worker model reaches its limit
+(usage limit or quota exhaustion), the run is interrupted and can be resumed once limits reset or
+quota is restored.
 
 ## Development
 
-Tests run with `npm test`. Type checking runs with `npm run typecheck`. Development-only fake-executor controls are `COINFLIP_FAKE=1`, `COINFLIP_EXECUTIONS=<path>`, `COINFLIP_FAKE_DELAY=<milliseconds>`, and the test-only crash hook `COINFLIP_TEST_CRASH_AFTER_LEDGER=<batch-index>`.
+Tests run with `npm test`. Type checking runs with `npm run typecheck`. Development-only
+fake-executor controls are `COINFLIP_FAKE=1`, `COINFLIP_EXECUTIONS=<path>`,
+`COINFLIP_FAKE_DELAY=<milliseconds>`, and the test-only crash hook
+`COINFLIP_TEST_CRASH_AFTER_LEDGER=<batch-index>`.
