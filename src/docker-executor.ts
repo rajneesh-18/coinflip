@@ -25,7 +25,7 @@ function tail(value: string, length = 600): string {
   return value.slice(-length).trim();
 }
 
-async function discoverTestFiles(target: string): Promise<string[]> {
+export async function discoverTestFiles(target: string): Promise<string[]> {
   const files: string[] = [];
   async function visit(directory: string): Promise<void> {
     for (const entry of await readdir(directory, { withFileTypes: true })) {
@@ -40,7 +40,7 @@ async function discoverTestFiles(target: string): Promise<string[]> {
     }
   }
   await visit(target);
-  return files.sort();
+  return files.sort((a, b) => a.localeCompare(b, 'en'));
 }
 
 function dockerRemove(name: string): Promise<void> {
