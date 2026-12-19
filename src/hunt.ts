@@ -202,11 +202,30 @@ async function runHuntWork(options: HuntOptions): Promise<void> {
   const tool = phaseTool(context, flakes);
   const workflow = huntWorkflow(options.maxFlakes, tool);
   const steps = options.maxFlakes * 19;
-  await runCheckpointedWorkflow({
-    id: options.id, checkpointPath: resolve('.coinflip', `${options.id}.hunt.checkpoint`),
-    steps, tools: [tool], workflow: workflow.workflow, resume: Boolean(options.resume),
-    restartOnResumeFailure: true,
-  });
+  try {
+    await runCheckpointedWorkflow({
+      id: options.id, checkpointPath: resolve('.coinflip', `${options.id}.hunt.checkpoint`),
+      steps, tools: [tool], workflow: workflow.workflow, resume: Boolean(options.resume),
+      restartOnResumeFailure: true,
+    });
+  } catch (error) {
+    if (options.minHours) {
+      const flakes = options.ledger.savedFlakes(options.id);
+      const hasPendingUsageLimit = flakes.some((flake) => {
+        const outcome = options.ledger.outcome(options.id, flake.name);
+        if (outcome !== 'pending') return false;
+        const phases = [3, 2, 1].map((attempt) => options.ledger.phase(options.id, flake.name, 'fix', attempt));
+        return phases.some((phase) => phase?.state === 'interrupted' && phase?.verdict === 'usage_limit');
+      });
+      if (hasPendingUsageLimit) {
+        await log(options.id, 'model limit reached; repairs wait, monitoring goes on');
+      } else {
+        throw error;
+      }
+    } else {
+      throw error;
+    }
+  }
   for (const flake of flakes) {
     const outcome = options.ledger.outcome(options.id, flake.name);
     if ([
@@ -245,7 +264,29 @@ async function monitorAfterRepair(
   while (options.ledger.hasMonitoringBatch(options.id, batch)) {
     batch += 1;
   }
+  let nextRepairTime = now() + 30 * 60 * 1000;
   while (now() < deadline) {
+    if (now() >= nextRepairTime) {
+      options.ledger.clearExhaustedModels(options.id);
+      const pendingFlakes = options.ledger.savedFlakes(options.id).filter(
+        (flake) => options.ledger.outcome(options.id, flake.name) === 'pending'
+      );
+      for (const flake of pendingFlakes) {
+        try {
+          await repairMonitoringFlake(context, flake);
+        } catch (error) {
+          const phases = [3, 2, 1].map((attempt) => options.ledger.phase(options.id, flake.name, 'fix', attempt));
+          const hasUsageLimit = phases.some((phase) => phase?.state === 'interrupted' && phase?.verdict === 'usage_limit');
+          if (hasUsageLimit) {
+            await log(options.id, 'model limit reached; repairs wait, monitoring goes on');
+            break;
+          } else {
+            throw error;
+          }
+        }
+      }
+      nextRepairTime = now() + 30 * 60 * 1000;
+    }
     const branches = [{ label: 'original', target: options.target }];
     for (const flake of options.ledger.savedFlakes(options.id)) {
       const outcome = options.ledger.outcome(options.id, flake.name);
@@ -318,7 +359,20 @@ async function monitorAfterRepair(
       .filter((flake) => !knownNames.has(flake.name)).slice(0, Math.max(0, capacity));
     if (discovered.length > 0) {
       options.ledger.setFlakes(options.id, [...existing, ...discovered]);
-      for (const flake of discovered) await repairMonitoringFlake(context, flake);
+      for (const flake of discovered) {
+        try {
+          await repairMonitoringFlake(context, flake);
+        } catch (error) {
+          const phases = [3, 2, 1].map((attempt) => options.ledger.phase(options.id, flake.name, 'fix', attempt));
+          const hasUsageLimit = phases.some((phase) => phase?.state === 'interrupted' && phase?.verdict === 'usage_limit');
+          if (hasUsageLimit) {
+            await log(options.id, 'model limit reached; repairs wait, monitoring goes on');
+            break;
+          } else {
+            throw error;
+          }
+        }
+      }
     }
     const remaining = deadline - now();
     if (remaining > 0) await wait(Math.min(60_000, remaining));

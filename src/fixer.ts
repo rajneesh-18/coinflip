@@ -63,12 +63,20 @@ function resultMetadata(stdout: string):
 function checkLimit(stdout: string, stderr: string): 'rate_limited' | 'usage_limit' | undefined {
   let errorText = stderr;
   try {
-    const result = JSON.parse(stdout) as { error?: unknown; errors?: unknown };
-    errorText = `${stderr} ${JSON.stringify(result.error ?? '')} ${JSON.stringify(result.errors ?? '')}`;
+    const result = JSON.parse(stdout) as Record<string, unknown>;
+    const errorFields = [
+      result.error,
+      result.errors,
+      result.message,
+      result.reason,
+      result.detail,
+      result.details,
+    ];
+    errorText = `${stderr} ${errorFields.map((f) => JSON.stringify(f ?? '')).join(' ')}`;
   } catch {
     // ignore non-json stdout
   }
-  if (/per minute/i.test(errorText)) {
+  if (/per minute|rate limited/i.test(errorText)) {
     return 'rate_limited';
   }
   if (/usage limit|quota exhausted|resource_exhausted/i.test(errorText)) {
@@ -145,29 +153,29 @@ export async function runFixer(options: RunFixerOptions): Promise<FixResult> {
     const output = [stdout, finished.result?.stderr ?? '',
       finished.error ?? ''].filter(Boolean).join('\n');
     const code = finished.result?.exitCode;
-    const limit = checkLimit(finished.result?.stdout ?? '', finished.result?.stderr ?? '');
+    const limit = checkLimit(stdout, finished.result?.stderr ?? '');
     if (isPermissionDenied(finished.result?.stdout ?? '', code)) {
       const changed = await options.changed();
       const early = changed ? '\nworker stopped early' : '';
-      return { status: changed ? 'failed' : 'permission_denied', output: `${output}${early}`, changed, sessionId: session.id };
+      return { status: changed ? 'failed' : 'permission_denied', output: `${output}${early}`, changed, sessionId: session.id, ...metadata };
     }
     if (limit === 'rate_limited') {
-      return { status: 'rate_limited', output, changed: false, sessionId: session.id };
+      return { status: 'rate_limited', output, changed: false, sessionId: session.id, ...metadata };
     }
     if (limit === 'usage_limit') {
-      return { status: 'usage_limit', output, changed: false, sessionId: session.id };
+      return { status: 'usage_limit', output, changed: false, sessionId: session.id, ...metadata };
     }
     if (code === 75) {
-      return { status: 'connection_lost', output, changed: false, sessionId: session.id };
+      return { status: 'connection_lost', output, changed: false, sessionId: session.id, ...metadata };
     }
     if (code === 137 || code === 143 || finished.result?.timedOut === true ||
         finished.status === 'timed_out' || finished.status === 'cancelled') {
-      return { status: 'timed_out', output, changed: false, sessionId: session.id };
+      return { status: 'timed_out', output, changed: false, sessionId: session.id, ...metadata };
     }
     if (code !== 0 || finished.status !== 'succeeded') {
       const changed = code === 1 ? await options.changed() : false;
       const early = code === 1 && changed ? '\nworker stopped early' : '';
-      return { status: 'failed', output: `${output}${early}`, changed, sessionId: session.id };
+      return { status: 'failed', output: `${output}${early}`, changed, sessionId: session.id, ...metadata };
     }
     const changed = await options.changed();
     return { status: changed ? 'finished' : 'failed', output, changed,

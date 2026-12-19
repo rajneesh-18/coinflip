@@ -39,6 +39,14 @@ if (settings.mode === 'rate-limit') {
   console.error('rate limit exceeded per minute');
   process.exit(1);
 }
+if (settings.mode === 'timeout-rate-limit') {
+  console.log(JSON.stringify({
+    token_usage: { turn: { input_tokens: 5 } },
+    model_steps: 2,
+  }));
+  console.error("agent error: the run's time limit ended it while the provider was being retried (--timeout 50m 00s): rate limited; the provider's last refusal: You exceeded your current quota");
+  process.exit(143);
+}
 if (settings.mode === 'resource-exhausted') {
   console.error('RESOURCE_EXHAUSTED error');
   process.exit(1);
@@ -175,6 +183,13 @@ test('fixer recognizes empty diff, connection retry, timeout and usage limit', a
     const result = await execute(rateLimit);
     assert.equal(result.status, 'rate_limited');
   } finally { await cleanup(rateLimit); }
+  const timeoutRateLimit = await setup('timeout-rate-limit');
+  try {
+    const result = await execute(timeoutRateLimit);
+    assert.equal(result.status, 'rate_limited');
+    assert.equal(result.tokenUsage, '{"turn":{"input_tokens":5}}');
+    assert.equal(result.modelRequests, 2);
+  } finally { await cleanup(timeoutRateLimit); }
   const resourceExhausted = await setup('resource-exhausted');
   try {
     const result = await execute(resourceExhausted);

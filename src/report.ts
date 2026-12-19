@@ -114,6 +114,7 @@ function reportTest(ledger: Ledger, id: string, name: string): string[] {
   }
   let plainOutcome: string = outcome;
   const failedWhileMonitoring = rep.failed > 0;
+  const hasUsageLimit = phases.some((p) => p.phase === 'fix' && p.state === 'interrupted' && p.verdict === 'usage_limit');
   if (failedWhileMonitoring) {
     plainOutcome = 'failed again while monitoring, needs human attention';
   } else if (outcome === 'ready_for_review') plainOutcome = 'proved; review required';
@@ -121,6 +122,9 @@ function reportTest(ledger: Ledger, id: string, name: string): string[] {
     plainOutcome = 'fixed in test code; check for a hidden bug';
   } else if (outcome === 'fixed_not_published') plainOutcome = 'proved fixed';
   else if (outcome === 'needs_you') plainOutcome = 'needs human attention';
+  else if (outcome === 'pending' && hasUsageLimit) {
+    plainOutcome = 'not finished, the free model limit was reached';
+  }
   lines.push(`Outcome: ${plainOutcome}.`);
   if (outcome === 'needs_you' || outcome === 'pending') {
     lines.push(`Evidence: ${evidenceFor(phaseFor(phases, 'diagnose'))}`);
@@ -173,13 +177,20 @@ export async function writeReport(
     const outcome = ledger.outcome(id, flake.name);
     return failedWhileMonitoring(flake.name) || outcome === 'needs_you';
   }).length;
+  const notFinished = flakes.filter((flake) => {
+    const outcome = ledger.outcome(id, flake.name);
+    const phases = ledger.phases(id).filter((p) => p.testName === flake.name);
+    const hasUsageLimit = phases.some((p) => p.phase === 'fix' && p.state === 'interrupted' && p.verdict === 'usage_limit');
+    return outcome === 'pending' && hasUsageLimit;
+  }).length;
   const stats = ledger.reportStats(id);
   const fallback = flakes.length === 0 ? 'No flakes were found.' :
     `${fixed} fixed, ${testOnly} fixed in test code, check that no bug is hidden, ` +
-      `${needs} needs you.`;
+      `${needs} needs you${notFinished > 0 ? `, ${notFinished} not finished` : ''}.`;
   const facts = [
     `Flakes: ${flakes.length}`, `Fixed: ${fixed}`, `Fixed in test code: ${testOnly}`,
     `Needs you: ${needs}`,
+    ...(notFinished > 0 ? [`Not finished: ${notFinished}`] : []),
     `Test runs: ${stats.results}`, `Infrastructure failures: ${stats.infrastructure}`,
   ];
   const candidate = modelOpening ? await modelOpening(facts).catch(() => undefined) : undefined;

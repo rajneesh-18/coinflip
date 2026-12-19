@@ -150,7 +150,7 @@ export async function fixPhase(
               continue;
             }
             if (modelResult.status === 'rate_limited') {
-              if (rateLimitCount >= 10) {
+              if (rateLimitCount >= 5) {
                 break;
               }
               rateLimitCount++;

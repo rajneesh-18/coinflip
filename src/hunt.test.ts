@@ -10,6 +10,7 @@ import { requireProgram } from './program-path.js';
 const git = requireProgram('git');
 import { runHunt } from './hunt.js';
 import { fixPhase } from './fix-phase.js';
+import { writeReport } from './report.js';
 import type { Executor } from './executor.js';
 import type { PublisherDriver } from './phase-common.js';
 
@@ -999,6 +1000,73 @@ test('fix phase retries on permission_denied up to 3 times and includes required
     const phase = value.ledger.phase(value.id, 'bug.test.js :: flaky', 'fix', 1);
     assert.equal(phase?.state, 'failed');
     assert.equal(phase?.verdict, 'permission_denied');
+  } finally {
+    if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = oldKey;
+    await cleanup(value);
+  }
+});
+
+test('all models report usage_limit for the whole run: ends after minHours, flake is pending and report has not finished line', async () => {
+  const value = await fixture();
+  const oldKey = process.env.GEMINI_API_KEY;
+  let clock = Date.now();
+  try {
+    const settings = options(value, executor(['bug.test.js :: flaky']), {
+      minHours: 1,
+      now: () => clock,
+      wait: async (milliseconds) => {
+        clock += milliseconds;
+        clock += 3600 * 1000 * 2;
+      },
+      fixer: async () => {
+        return { status: 'usage_limit', output: 'limit', changed: false, sessionId: 'fake' };
+      },
+    });
+    await runHunt(settings);
+    assert.equal(value.ledger.outcome(value.id, 'bug.test.js :: flaky'), 'pending');
+    assert.ok(value.ledger.monitoringCount(value.id) > 0);
+    const reportPath = await writeReport(value.ledger, value.id);
+    const report = await readFile(reportPath, 'utf8');
+    assert.match(report, /Outcome: not finished, the free model limit was reached\./);
+    assert.match(report, /1 not finished/);
+  } finally {
+    if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = oldKey;
+    await cleanup(value);
+  }
+});
+
+test('usage_limit at first, then after 30 minutes the fixer works: flake ends as fixed_not_published and diagnosis ran only once', async () => {
+  const value = await fixture();
+  const oldKey = process.env.GEMINI_API_KEY;
+  let clock = Date.now();
+  let diagnoseCalls = 0;
+  let first = true;
+  try {
+    const settings = options(value, executor(['bug.test.js :: flaky']), {
+      minHours: 2,
+      now: () => clock,
+      wait: async (milliseconds) => {
+        clock += milliseconds;
+        clock += 30 * 60 * 1000;
+      },
+      diagnoseCall: async () => {
+        diagnoseCalls += 1;
+        return JSON.stringify({ cause: 'cause', evidence: ['ev'], suggestedFix: 'fix', file: 'bug.test.js' });
+      },
+      fixer: async ({ worktree }) => {
+        if (first) {
+          first = false;
+          return { status: 'usage_limit', output: 'limit', changed: false, sessionId: 'fake' };
+        }
+        await writeFile(join(worktree, 'package', 'bug.js'), 'export const value = 1;\n');
+        return { status: 'finished', output: '', changed: true, sessionId: 'fake' };
+      },
+    });
+    await runHunt(settings);
+    assert.equal(value.ledger.outcome(value.id, 'bug.test.js :: flaky'), 'fixed_not_published');
+    assert.equal(value.ledger.phases(value.id).filter((p) => p.phase === 'diagnose').length, 1);
   } finally {
     if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = oldKey;
