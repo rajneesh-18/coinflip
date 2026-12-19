@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Ledger, type PhaseState } from './ledger.js';
+import { Ledger, type PhaseState, type PhaseRecord } from './ledger.js';
 import { reproduceTest, type ReproduceResult } from './reproduce.js';
 import type { Executor } from './executor.js';
 
@@ -9,7 +9,7 @@ export async function withLedger(
   id: string,
   batches: number,
   size: number,
-  options: any,
+  options: Record<string, unknown>,
   body: (args: { ledger: Ledger; directory: string }) => Promise<void>
 ) {
   const directory = await mkdtemp(join(tmpdir(), `coinflip-${id}-`));
@@ -41,8 +41,8 @@ export function setReproduced(
   ledger: Ledger,
   id: string,
   testName: string,
-  verdict: any,
-  more: any = {}
+  verdict: Record<string, unknown>,
+  more: Partial<PhaseRecord> = {}
 ) {
   ledger.setPhase(id, {
     testName,
@@ -65,7 +65,7 @@ export function setProof(
   testName: string,
   state: PhaseState,
   afterCount: number,
-  verdict: any
+  verdict: Record<string, unknown>
 ) {
   ledger.setPhase(id, {
     testName,

@@ -50,6 +50,19 @@ async function cleanup(value: Fixture): Promise<void> {
   await rm(value.directory, { recursive: true, force: true });
 }
 
+async function withFixture(body: (value: Fixture) => Promise<void>) {
+  const value = await fixture();
+  const oldKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = 'fake';
+  try {
+    await body(value);
+  } finally {
+    if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = oldKey;
+    await cleanup(value);
+  }
+}
+
 function isOriginalCode(target: string): boolean {
   return execFileSync(git, ['-C', target, 'rev-list', '--count', 'HEAD'], { encoding: 'utf8' }).trim() === '1';
 }
@@ -256,9 +269,7 @@ test('hunt fixes a flake on its first attempt and commits only the fix', async (
 });
 
 test('a worker that exits early with a useful diff continues to inspection', async () => {
-  const value = await fixture();
-  const oldKey = process.env.GEMINI_API_KEY;
-  try {
+  await withFixture(async (value) => {
     await run(value, executor(['bug.test.js :: flaky']), {
       fixer: async ({ worktree }) => {
         await writeFile(join(worktree, 'package', 'bug.js'), 'export const value = 1;\\n');
@@ -269,11 +280,7 @@ test('a worker that exits early with a useful diff continues to inspection', asy
     const phase = value.ledger.phase(value.id, 'bug.test.js :: flaky', 'fix', 1);
     assert.equal(phase?.state, 'completed');
     assert.equal(phase?.verdict, 'finished early, continuing to inspection');
-  } finally {
-    if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
-    else process.env.GEMINI_API_KEY = oldKey;
-    await cleanup(value);
-  }
+  });
 });
 
 test('rejected fix is retried with saved feedback, then proven', async () => {
@@ -532,17 +539,11 @@ test('inspection recovers a commit made before its ledger checkpoint', async () 
 });
 
 test('three failed proofs end in needs_you', async () => {
-  const value = await fixture();
-  const oldKey = process.env.GEMINI_API_KEY;
-  try {
+  await withFixture(async (value) => {
     await run(value, executor(['bug.test.js :: flaky'], () => 'failed'));
     assert.equal(value.ledger.outcome(value.id, 'bug.test.js :: flaky'), 'needs_you');
     assert.equal(value.ledger.phases(value.id).filter((phase) => phase.phase === 'fix').length, 3);
-  } finally {
-    if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
-    else process.env.GEMINI_API_KEY = oldKey;
-    await cleanup(value);
-  }
+  });
 });
 
 test('usage limit interrupts and resumes the same attempt', async () => {

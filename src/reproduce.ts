@@ -60,8 +60,8 @@ export async function reproduceTest(options: {
       }
 
       const results = await runTestBatch({
-        size: size,
-        scope: scope,
+        size,
+        scope,
         testName: options.testName,
         testFile: options.testFile,
         target: options.target,
@@ -69,7 +69,6 @@ export async function reproduceTest(options: {
         batch: batchIndex,
         profile: bestCondition,
         seed: seedFor(`${options.id}:${options.testName}:${scope}:${bestCondition}`, batchIndex),
-        ledger: options.ledger,
         executor: options.executor,
         onRetry: async (retry) => {
           await writeLog(options.id, `reproduce infrastructure retry ${retry} for batch ${batch} scope ${scope}`);

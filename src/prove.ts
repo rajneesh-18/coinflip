@@ -97,9 +97,8 @@ export async function proveFix(options: {
         target: options.target,
         id: options.id,
         batch: batch,
-        profile: profile,
+        profile,
         seed: seedFor(`${options.id}:${options.testName}:${profile}`, batch),
-        ledger: options.ledger,
         executor: options.executor,
         onRetry: async (retry) => {
           await writeLog(options.id, `prove infrastructure retry ${retry} for batch ${batch}`);

@@ -1,6 +1,5 @@
 import type { Executor } from './executor.js';
 import type { Ledger, TestResult } from './ledger.js';
-import { log } from './log.js';
 import { retryBatch } from './retry.js';
 import type { ConditionProfile } from './conditions.js';
 
@@ -14,13 +13,11 @@ export async function runTestBatch(options: {
   batch: number;
   profile: ConditionProfile;
   seed: number;
-  ledger: Ledger;
   executor: Executor;
   onRetry: (retry: number) => Promise<void>;
   onStart?: () => Promise<void>;
   errorPrefix: string;
 }): Promise<TestResult[][]> {
-  const writeLog = log;
   return await retryBatch({
     delay: (milliseconds) => new Promise((done) => setTimeout(done, milliseconds)),
     onRetry: options.onRetry,
