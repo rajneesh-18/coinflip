@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { Ledger } from './ledger.js';
 import { requireProgram } from './program-path.js';
 
@@ -1068,6 +1068,43 @@ test('usage_limit at first, then after 30 minutes the fixer works: flake ends as
     await runHunt(settings);
     assert.equal(value.ledger.outcome(value.id, 'bug.test.js :: flaky'), 'fixed_not_published');
     assert.equal(value.ledger.phases(value.id).filter((p) => p.phase === 'diagnose').length, 1);
+  } finally {
+    if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = oldKey;
+    await cleanup(value);
+  }
+});
+
+test('repaired branch runs in correct target folder during monitoring', async () => {
+  const value = await fixture();
+  const oldKey = process.env.GEMINI_API_KEY;
+  const name = 'bug.test.js :: flaky';
+  const repairedFolders: string[] = [];
+  const original = executor([name]);
+  let clock = Date.now();
+  const recordingExecutor: Executor = {
+    execute: async (target, id, batch, iteration, testFile) => {
+      if (testFile || isOriginalCode(target)) {
+        return original.execute(target, id, batch, iteration, testFile);
+      }
+      repairedFolders.push(target);
+      return [{ name, outcome: 'passed' }];
+    },
+  };
+  try {
+    await runHunt(options(value, recordingExecutor, {
+      minHours: 1,
+      now: () => clock,
+      wait: async () => { clock += 2 * 60 * 60 * 1000; },
+    }));
+    assert.ok(repairedFolders.length > 0);
+    for (const folder of repairedFolders) {
+      assert.ok(folder.includes(join('.coinflip', 'worktrees')));
+      assert.equal(basename(folder), 'package');
+    }
+    const stats = value.ledger.monitoringBranchStats(value.id, name, name);
+    assert.ok(stats.total > 0);
+    assert.equal(stats.failed, 0);
   } finally {
     if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = oldKey;

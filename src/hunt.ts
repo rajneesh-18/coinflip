@@ -1,4 +1,4 @@
-import { resolve } from 'node:path';
+import { resolve, join } from 'node:path';
 import { existsSync } from 'node:fs';
 import { defineWorkflow, toolStep } from '@future-agi/omega-core';
 import type { ToolDefinition } from '@future-agi/omega-core';
@@ -14,7 +14,7 @@ import {
   addGateFailureComment, reproducePhase,
   provePhase, type HuntFlake, type HuntPhaseContext,
 } from './phases.js';
-import { createWorktree, worktreeHead } from './worktrees.js';
+import { createWorktree, worktreeHead, targetRelativePath } from './worktrees.js';
 import type { DiagnoseCall } from './detective.js';
 import type { ModelReview } from './skeptic.js';
 import type { ConditionProfile } from './conditions.js';
@@ -303,7 +303,7 @@ async function monitorAfterRepair(
       if (!inspection?.commitId) continue;
       const tree = createWorktree({ target: options.target, runId: options.id,
         testName: flake.name, commitId: inspection.commitId, preserveExisting: true });
-      branches.push({ label: flake.name, target: tree.path });
+      branches.push({ label: flake.name, target: join(tree.path, targetRelativePath(options.target, tree.repository)) });
     }
 
     const savedCondition = options.ledger.setBatchCondition(

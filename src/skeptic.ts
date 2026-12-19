@@ -287,7 +287,11 @@ export function inspectDiff(
   if (/^\+.*catch\s*\([^)]*\)\s*\{\s*\}/m.test(diff)) {
     rejected.push('test swallows errors');
   }
-  if (/^\+.*\b(?:sleep|setTimeout)\s*\(/im.test(diff)) flags.push('added sleep');
+  const addedSleepLines = diff.split('\n')
+    .filter((line) => line.startsWith('+') && !line.startsWith('+++') && /\b(?:sleep|setTimeout)\s*\(/i.test(line)).length;
+  const removedSleepLines = diff.split('\n')
+    .filter((line) => line.startsWith('-') && !line.startsWith('---') && /\b(?:sleep|setTimeout)\s*\(/i.test(line)).length;
+  if (addedSleepLines > removedSleepLines) flags.push('added sleep');
   if (/^\+.*(?:timeout|Timeout)\s*[:=]\s*\d+/m.test(diff)) flags.push('raised timeout');
   return { rejected: [...new Set(rejected)], flags };
 }

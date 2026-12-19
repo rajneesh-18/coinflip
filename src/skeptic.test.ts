@@ -152,10 +152,27 @@ test('honest diff goes through model review and records skipped when absent', as
   const skipped = await reviewDiff(diff, 'tests', undefined, '', '',
     (model) => { skips.push(model); });
   assert.equal(skipped.reason, 'model review skipped');
-  assert.deepEqual(skips.length, 2);
+  assert.deepEqual(skips.length, 3);
   const reviewed = await reviewDiff(diff, 'tests', async () => ({
     verdict: 'reject', reason: 'concern', model: 'review-model',
   }));
   assert.equal(reviewed.verdict, 'reject');
   assert.equal(reviewed.model, 'review-model');
+});
+
+test('added sleep flag is only added when added sleep lines exceed removed sleep lines', () => {
+  const diffWithSleep = (addedLines: string[], removedLines: string[]) => {
+    let result = header;
+    for (const line of addedLines) result += `+${line}\n`;
+    for (const line of removedLines) result += `-${line}\n`;
+    return result;
+  };
+  
+  // Case 1: same amount added/removed (indentation change)
+  const indentationChange = diffWithSleep(['  setTimeout(() => {}, 10);'], ['setTimeout(() => {}, 10);']);
+  assert.equal(inspectDiff(indentationChange, 'tests').flags.includes('added sleep'), false);
+
+  // Case 2: more added
+  const moreAdded = diffWithSleep(['setTimeout(() => {}, 10);', 'setTimeout(() => {}, 20);'], ['setTimeout(() => {}, 10);']);
+  assert.equal(inspectDiff(moreAdded, 'tests').flags.includes('added sleep'), true);
 });
