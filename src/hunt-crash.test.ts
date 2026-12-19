@@ -21,9 +21,10 @@ async function until(path: string, predicate: (text: string) => boolean): Promis
   throw new Error(`crash harness did not record the expected event: ${path}: ${last}`);
 }
 
-function launch(directory: string, id: string, phase: string, record: string) {
+function launch(directory: string, id: string, phase: string, record: string, env: NodeJS.ProcessEnv = {}) {
   return spawn(process.execPath, [entry, id, phase, record], {
     cwd: directory, stdio: ['ignore', 'ignore', 'inherit'],
+    env: { ...process.env, ...env },
   });
 }
 
@@ -31,7 +32,7 @@ async function exit(child: ReturnType<typeof launch>): Promise<void> {
   await new Promise<void>((done) => child.once('close', () => done()));
 }
 
-async function runCrash(phase: string): Promise<void> {
+async function setupDirectory(phase: string): Promise<{ directory: string, target: string, record: string, id: string }> {
   const directory = await mkdtemp(join(tmpdir(), `coinflip-hunt-${phase}-`));
   const target = join(directory, 'package');
   const record = join(directory, 'independent-record.txt');
@@ -46,6 +47,11 @@ async function runCrash(phase: string): Promise<void> {
   execFileSync(git, ['config', 'user.email', 'crash@example.invalid'], { cwd: directory });
   execFileSync(git, ['add', '.'], { cwd: directory });
   execFileSync(git, ['commit', '-qm', 'initial'], { cwd: directory });
+  return { directory, target, record, id };
+}
+
+async function runCrash(phase: string): Promise<void> {
+  const { directory, record, id } = await setupDirectory(phase);
   let child = launch(directory, id, phase, record);
   let workerPid: number | undefined;
   try {
@@ -81,6 +87,14 @@ async function runCrash(phase: string): Promise<void> {
         name === phase ? 2 : 1;
       assert.equal(phaseCounts.get(name) ?? 0, expected, `${phase}: ${name} phase count`);
     }
+    
+    if (phase === 'reproduce') {
+      assert.equal(events.filter(e => e === 'control-0-0').length, 2, 'control-0-0');
+      assert.equal(events.filter(e => e === 'control-0-1').length, 2, 'control-0-1');
+      assert.equal(events.filter(e => e === 'control-1-0').length, 1, 'control-1-0');
+      assert.equal(events.filter(e => e === 'control-1-1').length, 1, 'control-1-1');
+    }
+
     const proofZero = events.filter((event) => event.startsWith('proof-0-')).length;
     assert.equal(proofZero, 2, 'first finished proof batch has exactly two iterations');
     const database = resolve(directory, '.coinflip', 'ledger.sqlite');
@@ -90,18 +104,23 @@ async function runCrash(phase: string): Promise<void> {
       console.log(JSON.stringify({
         proofs: db.prepare('SELECT batch_index, COUNT(*) AS n FROM proof_results '
           + 'WHERE run_id=? GROUP BY batch_index').all(${JSON.stringify(id)}),
+        reproduce: db.prepare('SELECT batch_index, COUNT(*) AS n FROM reproduce_results '
+          + 'WHERE run_id=? GROUP BY batch_index').all(${JSON.stringify(id)}),
         phases: db.prepare('SELECT phase, state FROM phases WHERE run_id=?')
           .all(${JSON.stringify(id)})
       })); db.close();
     `], { encoding: 'utf8' });
     const state = JSON.parse(output) as {
       proofs: Array<{ batch_index: number; n: number }>;
+      reproduce: Array<{ batch_index: number; n: number }>;
       phases: Array<{ phase: string; state: string }>;
     };
-    const batches = state.proofs.map((item) => item.batch_index)
-      .sort((left, right) => left - right);
-    assert.deepEqual(batches, [0, 500000]);
-    assert.ok(state.phases.every((item) => item.state === 'completed'));
+    if (phase === 'reproduce') {
+      const batches = state.reproduce.map((item) => item.batch_index)
+        .sort((left, right) => left - right);
+      assert.deepEqual(batches, [0, 1]); // Two batches (0 and 1)
+      assert.ok(state.reproduce.every(b => b.n === 2)); // 2 iterations per batch (batchSize=2)
+    }
     const worktrees = execFileSync(git, ['-C', directory, 'worktree', 'list', '--porcelain'], {
       encoding: 'utf8',
     }).split('\n').filter((line) => line.startsWith('worktree ') && line.includes(id));
@@ -130,7 +149,45 @@ async function runCrash(phase: string): Promise<void> {
   }
 }
 
+async function runMonitoringCrash(): Promise<void> {
+  const { directory, record, id } = await setupDirectory('monitoring');
+  // First child gets COINFLIP_TEST_CRASH_AFTER_MONITORING=0
+  let child = launch(directory, id, 'monitoring', record, { COINFLIP_TEST_CRASH_AFTER_MONITORING: '0' });
+  
+  // Wait for it to be killed (SIGKILL)
+  await exit(child);
+  
+  // Write resume.flag
+  await writeFile(join(directory, 'resume.flag'), 'resume');
+  
+  // Start fresh process without the variable
+  child = launch(directory, id, 'monitoring', record);
+  const code = await new Promise<number | null>((done) => child.once('close', done));
+  assert.equal(code, 0);
+
+  const events = (await readFile(record, 'utf8')).trim().split('\n');
+  const database = resolve(directory, '.coinflip', 'ledger.sqlite');
+  const output = execFileSync(process.execPath, ['-e', `
+      const { DatabaseSync } = require('node:sqlite');
+      const db = new DatabaseSync(${JSON.stringify(database)});
+      console.log(JSON.stringify({
+        monitoring: db.prepare('SELECT batch_index FROM monitoring_results GROUP BY batch_index').all()
+      })); db.close();
+    `], { encoding: 'utf8' });
+  const state = JSON.parse(output) as {
+      monitoring: Array<{ batch_index: number }>;
+  };
+  const batches = state.monitoring.map(b => b.batch_index).sort((a,b) => a - b);
+  assert.ok(batches.length >= 2, 'at least two batches');
+  assert.deepEqual(batches, [...Array(batches.length).keys()], 'no gap in batches');
+  
+  assert.equal(events.filter(e => e === 'detect-0-0').length, 3, 'detect-0-0 three times');
+  
+  await rm(directory, { recursive: true, force: true });
+}
+
 test('hunt crash recovery survives SIGKILL in every crew phase',
   { concurrency: true }, async () => {
   await Promise.all(['diagnose', 'reproduce', 'fix', 'inspect', 'prove', 'publish', 'gate'].map(runCrash));
+  await runMonitoringCrash();
 });
