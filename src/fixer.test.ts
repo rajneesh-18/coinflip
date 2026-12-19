@@ -47,6 +47,10 @@ if (settings.mode === 'permission') {
   console.log(JSON.stringify({ exit_classification: 'permission_fail' }));
   process.exit(1);
 }
+if (settings.mode === 'permission-count') {
+  console.log(JSON.stringify({ permissions: { denied: 1 } }));
+  process.exit(1);
+}
 if (settings.mode === 'nonzero') process.exit(1);
 if (settings.mode === 'nonzero-changed') {
   writeFileSync(join(root, 'changed'), 'yes');
@@ -202,8 +206,13 @@ test('permission failure preserves changed work and ignores unchanged work', asy
   const unchanged = await setup('permission');
   try {
     const result = await execute(unchanged);
-    assert.equal(result.status, 'failed');
+    assert.equal(result.status, 'permission_denied');
     assert.equal(result.changed, false);
     assert.doesNotMatch(result.output, /worker stopped early/);
   } finally { await cleanup(unchanged); }
+  const permissionCount = await setup('permission-count');
+  try {
+    const result = await execute(permissionCount);
+    assert.equal(result.status, 'permission_denied');
+  } finally { await cleanup(permissionCount); }
 });

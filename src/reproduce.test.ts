@@ -25,6 +25,7 @@ test('reproduce step tries scope file then scope run and succeeds on file', asyn
     const result = await reproduceTest({
       id: 'rep-file', testName: 'bug.test.js :: flaky', testFile: 'bug.test.js',
       target: directory, batchSize: 3, ledger, executor,
+      writeLog: async () => undefined,
     });
     assert.equal(result.succeeded, true);
     assert.equal(result.scope, 'file');
@@ -51,6 +52,7 @@ test('reproduce step tries scope file, fails, then scope run and succeeds on run
     const result = await reproduceTest({
       id: 'rep-run', testName: 'bug.test.js :: flaky', testFile: 'bug.test.js',
       target: directory, batchSize: 3, ledger, executor,
+      writeLog: async () => undefined,
     });
     assert.equal(result.succeeded, true);
     assert.equal(result.scope, 'run');
@@ -72,6 +74,7 @@ test('reproduce step fails with could not reproduce when neither scope fails', a
     const result = await reproduceTest({
       id: 'rep-none', testName: 'bug.test.js :: flaky', testFile: 'bug.test.js',
       target: directory, batchSize: 3, ledger, executor,
+      writeLog: async () => undefined,
     });
     assert.equal(result.succeeded, false);
     assert.equal(result.reason, 'could not reproduce');
@@ -95,6 +98,7 @@ test('proof calculation handles too rare to prove as needs_you', async () => {
       id: 'rare', testName: 'bug.test.js :: flaky', testFile: 'bug.test.js',
       target: directory, proveRuns: 3, batchSize: 1, ledger, originalFlakes: new Set(),
       executor: { execute: async () => [{ name: 'bug.test.js :: flaky', outcome: 'passed' }] },
+      writeLog: async () => undefined,
     });
     assert.equal(result.passed, false);
     assert.equal(result.reason, 'too rare to prove');
@@ -120,6 +124,7 @@ test('a test that fails in every tenth run gives 3 failures of 30 runs', async (
     const result = await reproduceTest({
       id: 'tenth', testName: 'bug.test.js :: flaky', testFile: 'bug.test.js',
       target: directory, batchSize: 1, ledger, executor,
+      writeLog: async () => undefined,
     });
     assert.equal(result.succeeded, true);
     assert.equal(result.failures, 3);
@@ -145,12 +150,14 @@ test('a second call on the same ledger runs no batch again', async () => {
     const result1 = await reproduceTest({
       id: 'second', testName: 'bug.test.js :: flaky', testFile: 'bug.test.js',
       target: directory, batchSize: 3, ledger, executor,
+      writeLog: async () => undefined,
     });
     assert.equal(result1.succeeded, true);
     const callsAfterFirst = calls;
     const result2 = await reproduceTest({
       id: 'second', testName: 'bug.test.js :: flaky', testFile: 'bug.test.js',
       target: directory, batchSize: 3, ledger, executor,
+      writeLog: async () => undefined,
     });
     assert.equal(result2.succeeded, true);
     assert.equal(calls, callsAfterFirst);

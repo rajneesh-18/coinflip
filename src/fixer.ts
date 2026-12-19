@@ -11,7 +11,7 @@ import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
 export interface FixResult {
-  status: 'finished' | 'failed' | 'connection_lost' | 'timed_out' | 'usage_limit' | 'rate_limited';
+  status: 'finished' | 'failed' | 'connection_lost' | 'timed_out' | 'usage_limit' | 'rate_limited' | 'permission_denied';
   output: string;
   changed: boolean;
   sessionId: string;
@@ -81,6 +81,22 @@ function hasUsageLimit(stdout: string, stderr: string): boolean {
   return checkLimit(stdout, stderr) === 'usage_limit';
 }
 
+function isPermissionDenied(stdout: string, code?: number): boolean {
+  try {
+    const value = JSON.parse(stdout) as {
+      exit_classification?: string;
+      permissions?: { denied?: number };
+    };
+    if (value.exit_classification === 'permission_fail') {
+      return true;
+    }
+    if (code === 1 && typeof value.permissions === 'object' && value.permissions !== null && Number(value.permissions.denied) > 0) {
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
 export interface RunFixerOptions {
   runId: string;
   worktree: string;
@@ -130,6 +146,11 @@ export async function runFixer(options: RunFixerOptions): Promise<FixResult> {
       finished.error ?? ''].filter(Boolean).join('\n');
     const code = finished.result?.exitCode;
     const limit = checkLimit(finished.result?.stdout ?? '', finished.result?.stderr ?? '');
+    if (isPermissionDenied(finished.result?.stdout ?? '', code)) {
+      const changed = await options.changed();
+      const early = changed ? '\nworker stopped early' : '';
+      return { status: changed ? 'failed' : 'permission_denied', output: `${output}${early}`, changed, sessionId: session.id };
+    }
     if (limit === 'rate_limited') {
       return { status: 'rate_limited', output, changed: false, sessionId: session.id };
     }

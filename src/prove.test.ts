@@ -138,6 +138,7 @@ test('3 failures in 30 runs with proveRuns 3 is too rare to prove and the execut
           return [{ name: 'a.test.js :: flaky', outcome: 'passed' }];
         },
       },
+      writeLog: async () => undefined,
     });
     assert.equal(result.passed, false);
     assert.equal(result.reason, 'too rare to prove');
@@ -154,21 +155,29 @@ test('3 in 10 with proveRuns 30 makes exactly 20 runs under reproducing conditio
   ledger.createRun('dist', directory, 'commit', false, 1, 1);
   ledger.setPhase('dist', {
     testName: 'a.test.js :: flaky', phase: 'reproduce', state: 'completed', attempts: 1,
-    beforeCount: 1, afterCount: 3, verdict: JSON.stringify({ succeeded: true, scope: 'file', condition: 'normal', failures: 3, runs: 10 }),
+    beforeCount: 1, afterCount: 3, verdict: JSON.stringify({ succeeded: true, scope: 'file', condition: 'slow-disk', failures: 3, runs: 10 }),
     flags: [], model: 'none', durationMs: 0,
   });
   try {
+    const profileCounts: Record<string, number> = {};
     const result = await proveFix({
       id: 'dist', testName: 'a.test.js :: flaky', testFile: 'a.test.js',
       target: directory, proveRuns: 30, batchSize: 10, ledger, originalFlakes: new Set(),
       executor: {
-        execute: async () => [{ name: 'a.test.js :: flaky', outcome: 'passed' }],
+        execute: async (_target, _id, _batch, _iteration, _testFile, profile) => {
+          const key = profile ?? 'normal';
+          profileCounts[key] = (profileCounts[key] ?? 0) + 1;
+          return [{ name: 'a.test.js :: flaky', outcome: 'passed' }];
+        },
       },
+      writeLog: async () => undefined,
     });
     assert.equal(result.passed, true);
     assert.equal(result.failingRuns, 20);
     assert.equal(result.normalRuns, 10);
     assert.equal(result.runs, 30);
+    assert.equal(profileCounts['slow-disk'], 20);
+    assert.equal(profileCounts['normal'], 10);
   } finally {
     ledger.close();
     rmSync(directory, { recursive: true, force: true });
@@ -196,6 +205,7 @@ test('one infrastructure iteration is made up and the proof still passes', async
           return [{ name: 'a.test.js :: flaky', outcome: 'passed' }];
         },
       },
+      writeLog: async () => undefined,
     });
     assert.equal(result.passed, true);
     assert.equal(result.runs, 3);
@@ -212,23 +222,25 @@ test('an unchanged fix whose test fails only when no test file is given is rejec
     ledger.createRun(`no-test-file-${attempt}`, directory, 'commit', false, attempt, 3);
     ledger.setPhase(`no-test-file-${attempt}`, {
       testName: 'bug.test.js :: flaky', phase: 'reproduce', state: 'completed', attempts: 1,
-      beforeCount: 1, afterCount: 3, verdict: JSON.stringify({ succeeded: true, scope: 'run', condition: 'normal', failures: 3, runs: 100 }),
+      beforeCount: 1, afterCount: 3, verdict: JSON.stringify({ succeeded: true, scope: 'run', condition: 'normal', failures: 3, runs: 3 }),
       flags: [], model: 'none', durationMs: 0,
     });
     try {
       const result = await proveFix({
         id: `no-test-file-${attempt}`, attempt, testName: 'bug.test.js :: flaky', testFile: 'bug.test.js',
-        target: directory, proveRuns: 10, batchSize: 1, ledger, originalFlakes: new Set(),
+        target: directory, proveRuns: 3, batchSize: 1, ledger, originalFlakes: new Set(),
         executor: {
           execute: async (_target, _id, _batch, _iteration, testFile) => {
             if (!testFile) {
-              return [{ name: 'bug.test.js :: flaky', outcome: 'failed' }];
+              return [{ name: 'bug.test.js :: flaky', outcome: 'failed', reason: 'fixed test failed' }];
             }
             return [{ name: 'bug.test.js :: flaky', outcome: 'passed' }];
           },
         },
+        writeLog: async () => undefined,
       });
       assert.equal(result.passed, false);
+      assert.match(result.reason, /fixed test failed/);
     } finally {
       ledger.close();
       rmSync(directory, { recursive: true, force: true });

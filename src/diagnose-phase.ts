@@ -84,6 +84,11 @@ export async function diagnosePhase(
     const diagnosis = await diagnose(input, context.diagnoseCall, undefined, undefined,
       (model, reason) => log(context.id,
         `model skipped model=${model} reason=${reason.replace(/\s+/g, ' ').slice(0, 160)}`));
+    diagnosis.diagnosis.cause = diagnosis.diagnosis.cause.slice(0, 1500);
+    diagnosis.diagnosis.suggestedFix = diagnosis.diagnosis.suggestedFix.slice(0, 1500);
+    diagnosis.diagnosis.evidence = diagnosis.diagnosis.evidence
+      .slice(0, 10)
+      .map((entry) => entry.slice(0, 500));
     phase.state = 'completed';
     phase.beforeCount = input.failureCount;
     phase.model = diagnosis.model;
