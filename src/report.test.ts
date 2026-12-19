@@ -47,6 +47,37 @@ test('report uses ledger outcomes and does not claim unproved fixes', async () =
   }
 });
 
+test('report handles reproduce and proof outcomes', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'coinflip-report-reproduce-'));
+  const original = process.cwd();
+  const ledger = new Ledger(join(directory, 'ledger.sqlite'));
+  try {
+    process.chdir(directory);
+    ledger.createRun('rep-test', '.', 'commit', false, 1, 2, { kind: 'hunt' });
+    ledger.setFlakes('rep-test', [{ name: 'f.test.js', failed: 1, total: 2 }]);
+    ledger.setPhase('rep-test', {
+      testName: 'f.test.js', phase: 'reproduce', state: 'completed',
+      attempts: 1, beforeCount: 1, afterCount: 0,
+      verdict: JSON.stringify({ scope: 'run', condition: 'c', failures: 1, runs: 2 }),
+      flags: [], model: 'none', durationMs: 1,
+    });
+    ledger.setPhase('rep-test', {
+      testName: 'f.test.js', phase: 'prove', state: 'completed',
+      attempts: 1, beforeCount: 0, afterCount: 0,
+      verdict: JSON.stringify({ total: 2, condition: 'c', n: 2 }),
+      flags: [], model: 'none', durationMs: 1,
+    });
+    const report = await readFile(await writeReport(ledger, 'rep-test'), 'utf8');
+    assert.match(report, /Control: the original failed 1 of 2 runs under c with all test files\./);
+    assert.match(report, /Proof: the repaired code failed 0 of 2 runs \(2 under c condition, 0 under normal condition\)\./);
+    assert.match(report, /A fix that does nothing would pass this with a chance of about 25\.0%/);
+  } finally {
+    ledger.close();
+    process.chdir(original);
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test('report identifies a passing test-only fix as needing bug review', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'coinflip-report-test-only-'));
   const original = process.cwd();

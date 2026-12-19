@@ -50,6 +50,7 @@ async function runCrash(phase: string): Promise<void> {
   let workerPid: number | undefined;
   try {
     const trigger = phase === 'diagnose' ? 'diagnose-call' :
+      phase === 'reproduce' ? 'phase-reproduce' :
       phase === 'fix' ? 'worker-' :
       phase === 'inspect' ? 'inspect-call' : phase === 'prove' ? 'proof-waiting' :
       phase === 'publish' ? 'pr-created' : '<!-- coinflip:';
@@ -74,7 +75,7 @@ async function runCrash(phase: string): Promise<void> {
       const name = event.slice('phase-'.length);
       phaseCounts.set(name, (phaseCounts.get(name) ?? 0) + 1);
     }
-    for (const name of ['diagnose', 'fix', 'inspect', 'prove', 'publish', 'gate']) {
+    for (const name of ['diagnose', 'reproduce', 'fix', 'inspect', 'prove', 'publish', 'gate']) {
       const publishing = phase === 'publish' || phase === 'gate';
       const expected = !publishing && ['publish', 'gate'].includes(name) ? 0 :
         name === phase ? 2 : 1;
@@ -131,5 +132,5 @@ async function runCrash(phase: string): Promise<void> {
 
 test('hunt crash recovery survives SIGKILL in every crew phase',
   { concurrency: true }, async () => {
-  await Promise.all(['diagnose', 'fix', 'inspect', 'prove', 'publish', 'gate'].map(runCrash));
+  await Promise.all(['diagnose', 'reproduce', 'fix', 'inspect', 'prove', 'publish', 'gate'].map(runCrash));
 });

@@ -57,11 +57,9 @@ export async function diagnosePhase(
     const gateFeedback = previousGate?.verdict
       ? [`Previous SonarQube gate: ${previousGate.verdict}`] : [];
     const oldDiff = previousDiff(context, previousInspect?.commitId);
-    const reproducePhaseRecord = context.ledger.phase(context.id, flake.name, 'reproduce', attempt);
-    let reproduceResult: { scope?: string; condition?: string; failures?: number; runs?: number } = {};
-    try {
-      reproduceResult = reproducePhaseRecord?.verdict ? JSON.parse(reproducePhaseRecord.verdict) : {};
-    } catch {}
+    const reproducePhaseRecord = context.ledger.phase(context.id, flake.name, 'reproduce', 1);
+    if (!reproducePhaseRecord) throw new Error(`No reproduce record for ${flake.name}`);
+    const reproduceResult = JSON.parse(reproducePhaseRecord.verdict) as { scope?: string; condition?: string; failures?: number; runs?: number };
     const input = {
       testIdentity: flake.name,
       failureCount: priorFailures.length > 0 ? priorFailures.length : reproduceResult.failures ?? flake.failed,

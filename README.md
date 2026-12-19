@@ -11,13 +11,12 @@ the morning.
 
 1. Detect: Docker runs the test suite in batches across condition profiles, identifying tests that fail
    intermittently while excluding infrastructure errors.
-2. Reproduce: Once per flaky test, before its first diagnosis, Coinflip runs the original code under the condition with the highest failure rate, trying scope 'file' (only the file of the test, up to 30 runs, ending at 3 failures) then scope 'run' (the same test files as detection, up to 30 runs, ending at 3 failures). If neither reproduces the failure, the outcome is needs_you with reason 'could not reproduce'.
-3. Diagnose: The Detective inspects failing tests and test output to produce a diagnosis, cause, and
-   evidence brief.
+2. Reproduce: Once per flaky test, Coinflip runs the original code under the condition with the highest failure rate, trying scope 'file' (only the file of the test) then scope 'run' (the same test files as detection). If it reproduces the failure, it uses that condition for proof.
+3. Diagnose: The Detective inspects failing tests and test output to produce a diagnosis, cause, and evidence brief.
 4. Fix: Fixer (= Tirion) reads the brief and applies a code repair inside a Git worktree.
 5. Inspect: The Skeptic reviews the fix against integrity rules, checking for assertion changes, test
    skipping, or hidden failures.
-6. Prove: Docker runs the proved test suite for the configured proof runs to verify zero failures.
+6. Prove: Coinflip runs the test suite to verify the fix, with two-thirds of the runs under the reproduced condition and one-third under normal condition.
 7. Publish: The publisher creates a Git branch, pushes it, and opens a GitHub pull request with
    detailed results.
 8. SonarQube Quality Gate: SonarQube Cloud analyzes the pull request commit and evaluates the
