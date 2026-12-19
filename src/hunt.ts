@@ -11,7 +11,7 @@ import { writeReport } from './report.js';
 import { stopRecordedWorker, workerRecordPath } from './worker-process.js';
 import {
   diagnosePhase, fixPhase, inspectPhase, markExhausted, publishPhase, gatePhase,
-  addGateFailureComment,
+  addGateFailureComment, reproducePhase,
   provePhase, type HuntFlake, type HuntPhaseContext,
 } from './phases.js';
 import { createWorktree, worktreeHead } from './worktrees.js';
@@ -92,6 +92,7 @@ function phaseTool(
         .includes(context.ledger.outcome(context.id, flake.name))) {
         return { done: true };
       }
+      if (phase === 'reproduce') await reproducePhase(context, flake, attempt);
       if (phase === 'diagnose') await diagnosePhase(context, flake, attempt);
       if (phase === 'fix') await fixPhase(context, flake, attempt);
       if (phase === 'inspect') await inspectPhase(context, flake, attempt);
@@ -111,6 +112,11 @@ function huntWorkflow(maxFlakes: number, tool: ToolDefinition) {
   const steps = [];
   for (let slot = 0; slot < maxFlakes; slot += 1) {
     for (let attempt = 1; attempt <= 3; attempt += 1) {
+      if (attempt === 1) {
+        steps.push(toolStep(`hunt-${slot}-reproduce-${attempt}`, tool, {
+          arguments: { slot, phase: 'reproduce', attempt },
+        }));
+      }
       steps.push(toolStep(`hunt-${slot}-diagnose-${attempt}`, tool, {
         arguments: { slot, phase: 'diagnose', attempt },
       }));
@@ -195,7 +201,7 @@ async function runHuntWork(options: HuntOptions): Promise<void> {
   };
   const tool = phaseTool(context, flakes);
   const workflow = huntWorkflow(options.maxFlakes, tool);
-  const steps = options.maxFlakes * 18;
+  const steps = options.maxFlakes * 19;
   await runCheckpointedWorkflow({
     id: options.id, checkpointPath: resolve('.coinflip', `${options.id}.hunt.checkpoint`),
     steps, tools: [tool], workflow: workflow.workflow, resume: Boolean(options.resume),
@@ -323,6 +329,10 @@ async function repairMonitoringFlake(
   context: HuntPhaseContext, flake: HuntFlake,
 ): Promise<void> {
   for (let attempt = 1; attempt <= 3; attempt += 1) {
+    if (attempt === 1) {
+      await reproducePhase(context, flake, attempt);
+      if (context.ledger.outcome(context.id, flake.name) === 'needs_you') return;
+    }
     await diagnosePhase(context, flake, attempt);
     await fixPhase(context, flake, attempt);
     await inspectPhase(context, flake, attempt);

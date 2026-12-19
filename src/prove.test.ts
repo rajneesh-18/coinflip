@@ -10,6 +10,11 @@ test('proof normalizes identities and exempts all detected failures', async () =
   const directory = mkdtempSync(join(tmpdir(), 'coinflip-proof-identities-'));
   const ledger = new Ledger(join(directory, 'ledger.sqlite'));
   ledger.createRun('identities', directory, 'commit', false, 1, 1);
+  ledger.setPhase('identities', {
+    testName: 'a.test.js :: fixed', phase: 'reproduce', state: 'completed', attempts: 1,
+    beforeCount: 1, afterCount: 1, verdict: JSON.stringify({ succeeded: true, scope: 'file', condition: 'normal', failures: 1, runs: 1 }),
+    flags: [], model: 'none', durationMs: 0,
+  });
   ledger.recordBatch('identities', 0, [[
     { name: 'a.test.js :: fixed', outcome: 'passed' },
     { name: 'a.test.js :: fixed', outcome: 'failed' },
@@ -45,6 +50,11 @@ test('failed proof counts use the requested attempt number', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'coinflip-proof-attempt-'));
   const ledger = new Ledger(join(directory, 'ledger.sqlite'));
   ledger.createRun('attempts', directory, 'commit', false, 1, 1);
+  ledger.setPhase('attempts', {
+    testName: 'a.test.js :: fixed', phase: 'reproduce', state: 'completed', attempts: 1,
+    beforeCount: 1, afterCount: 1, verdict: JSON.stringify({ succeeded: true, scope: 'file', condition: 'normal', failures: 1, runs: 1 }),
+    flags: [], model: 'none', durationMs: 0,
+  });
   try {
     const result = await proveFix({
       id: 'attempts', testName: 'a.test.js :: fixed', testFile: 'a.test.js',
@@ -69,6 +79,11 @@ test('proof batches are recorded once and ignore previously flaky neighbors', as
   const directory = mkdtempSync(join(tmpdir(), 'coinflip-proof-'));
   const ledger = new Ledger(join(directory, 'ledger.sqlite'));
   ledger.createRun('proof', directory, 'commit', false, 1, 2);
+  ledger.setPhase('proof', {
+    testName: 'a.test.js :: fixed', phase: 'reproduce', state: 'completed', attempts: 1,
+    beforeCount: 1, afterCount: 1, verdict: JSON.stringify({ succeeded: true, scope: 'file', condition: 'normal', failures: 1, runs: 1 }),
+    flags: [], model: 'none', durationMs: 0,
+  });
   ledger.recordBatch('proof', 0, [
     [{ name: 'a.test.js :: fixed', outcome: 'failed' },
       { name: 'a.test.js :: fixed', outcome: 'passed' }],

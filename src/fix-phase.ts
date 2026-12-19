@@ -58,6 +58,11 @@ export async function fixPhase(
     const file = shellQuote(testFile(flake.name));
     const command = `node --test${nodeArgs} --test-name-pattern=${shellQuote(pattern)} ${file}`;
     const nameHash = createHash('sha256').update(flake.name).digest('hex').slice(0, 10);
+    const reproducePhaseRecord = context.ledger.phase(context.id, flake.name, 'reproduce', attempt);
+    let reproduceResult: { scope?: string; condition?: string; failures?: number; runs?: number } = {};
+    try {
+      reproduceResult = reproducePhaseRecord?.verdict ? JSON.parse(reproducePhaseRecord.verdict) : {};
+    } catch {}
     const briefPath = resolve('.coinflip', 'work', context.id,
       `${attempt}-${slug(flake.name)}-${nameHash}.md`);
     await mkdir(dirname(briefPath), { recursive: true });
@@ -67,6 +72,8 @@ export async function fixPhase(
       `Suggested fix: ${diagnosis.diagnosis.suggestedFix}`,
       `Suspected bug file: ${diagnosis.diagnosis.file}`,
       `Previous rejection: ${previousReason || 'none'}`,
+      `Control condition: ${reproduceResult.condition ?? 'normal'}, scope: ${reproduceResult.scope ?? 'file'}, failed ${reproduceResult.failures ?? flake.failed} of ${reproduceResult.runs ?? flake.total} runs.`,
+      reproduceResult.scope === 'run' ? 'The test does not fail when it is run alone, so a passing single run proves nothing.' : '',
       `Failure rates per condition: ${context.ledger.conditionCounts(context.id, flake.name)
         .map((row) => `${row.profile}: failed ${row.failed} of ${row.total}`)
         .join(', ') || 'none'}.`,

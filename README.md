@@ -11,17 +11,18 @@ the morning.
 
 1. Detect: Docker runs the test suite in batches across condition profiles, identifying tests that fail
    intermittently while excluding infrastructure errors.
-2. Diagnose: The Detective inspects failing tests and test output to produce a diagnosis, cause, and
+2. Reproduce: Once per flaky test, before its first diagnosis, Coinflip runs the original code under the condition with the highest failure rate, trying scope 'file' (only the file of the test, up to 30 runs, ending at 3 failures) then scope 'run' (the same test files as detection, up to 30 runs, ending at 3 failures). If neither reproduces the failure, the outcome is needs_you with reason 'could not reproduce'.
+3. Diagnose: The Detective inspects failing tests and test output to produce a diagnosis, cause, and
    evidence brief.
-3. Fix: Fixer (= Tirion) reads the brief and applies a code repair inside a Git worktree.
-4. Inspect: The Skeptic reviews the fix against integrity rules, checking for assertion changes, test
+4. Fix: Fixer (= Tirion) reads the brief and applies a code repair inside a Git worktree.
+5. Inspect: The Skeptic reviews the fix against integrity rules, checking for assertion changes, test
    skipping, or hidden failures.
-5. Prove: Docker runs the proved test suite for the configured proof runs to verify zero failures.
-6. Publish: The publisher creates a Git branch, pushes it, and opens a GitHub pull request with
+6. Prove: Docker runs the proved test suite for the configured proof runs to verify zero failures.
+7. Publish: The publisher creates a Git branch, pushes it, and opens a GitHub pull request with
    detailed results.
-7. SonarQube Quality Gate: SonarQube Cloud analyzes the pull request commit and evaluates the
+8. SonarQube Quality Gate: SonarQube Cloud analyzes the pull request commit and evaluates the
    quality gate status.
-8. Report: Coinflip writes a markdown report summarizing test outcomes, metrics, and statistics.
+9. Report: Coinflip writes a markdown report summarizing test outcomes, metrics, and statistics.
 
 Agents never merge.
 
@@ -107,8 +108,7 @@ along with monitoring run statistics.
 
 Only Node's built-in test runner is supported. No network access is permitted inside test containers
 (`--network none`). Proof is statistical rather than absolute. When a worker model reaches its limit
-(usage limit or quota exhaustion), the run is interrupted and can be resumed once limits reset or
-quota is restored.
+(usage limit or quota exhaustion), Coinflip first goes on with the next `--worker-model` and is only interrupted when all are used up.
 
 ## Development
 

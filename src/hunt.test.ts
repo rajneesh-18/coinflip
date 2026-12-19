@@ -48,15 +48,25 @@ async function cleanup(value: Fixture): Promise<void> {
   await rm(value.directory, { recursive: true, force: true });
 }
 
+function isOriginalCode(target: string): boolean {
+  return execFileSync(git, ['-C', target, 'rev-list', '--count', 'HEAD'], { encoding: 'utf8' }).trim() === '1';
+}
+
 function executor(names: string[], proof: (call: number) => 'passed' | 'failed' = () => 'passed') {
   let calls = 0;
   return {
-    execute: async (_target: string, _id: string, _batch: number, iteration: number,
+    execute: async (target: string, _id: string, _batch: number, iteration: number,
       testFile?: string) => {
       if (!testFile) {
         return names.map((name) => ({
           name, outcome: iteration === 0 ? 'passed' as const : 'failed' as const,
           reason: 'intermittent',
+        }));
+      }
+      if (isOriginalCode(target)) {
+        return names.map((name) => ({
+          name: `${testFile}${name.slice(name.indexOf(' :: '))}`,
+          outcome: 'failed' as const, reason: 'still flaky',
         }));
       }
       calls += 1;
@@ -220,7 +230,7 @@ test('hunt fixes a flake on its first attempt and commits only the fix', async (
       JSON.stringify({ phases: value.ledger.phases(value.id),
         proofs: value.ledger.proofResults(value.id, 'bug.test.js :: flaky', 1) }));
     assert.deepEqual(value.ledger.phases(value.id).map((phase) => phase.phase), [
-      'diagnose', 'fix', 'inspect', 'prove',
+      'diagnose', 'fix', 'inspect', 'prove', 'reproduce',
     ]);
     const targetHead = execFileSync(git, ['-C', value.directory, 'rev-parse', 'HEAD'],
       { encoding: 'utf8' }).trim();
@@ -773,12 +783,17 @@ test('monitoring discovers and repairs a new flake when a slot remains', async (
   let clock = Date.now();
   const flakyName = 'bug.test.js :: monitoring-only';
   const monitoringExecutor: Executor = {
-    execute: async (_target, _id, _batch, iteration, testFile) => {
-      if (testFile) return [{ name: `${testFile} :: monitoring-only`, outcome: 'passed' }];
-      return [
-        { name: 'bug.test.js :: flaky', outcome: iteration === 0 ? 'passed' : 'failed' },
-        { name: flakyName, outcome: iteration === 0 ? 'passed' : 'failed' },
-      ];
+    execute: async (target, _id, _batch, iteration, testFile) => {
+      if (!testFile) {
+        return [
+          { name: 'bug.test.js :: flaky', outcome: iteration === 0 ? 'passed' : 'failed' },
+          { name: flakyName, outcome: iteration === 0 ? 'passed' : 'failed' },
+        ];
+      }
+      if (isOriginalCode(target)) {
+        return [{ name: `${testFile} :: monitoring-only`, outcome: 'failed', reason: 'still flaky' }];
+      }
+      return [{ name: `${testFile} :: monitoring-only`, outcome: 'passed' }];
     },
   };
   try {
@@ -843,8 +858,13 @@ test('monitoring resume continues from next batch without duplication or loss', 
   let clock = Date.now();
   let batchesRun = 0;
   const monitoringExecutor: Executor = {
-    execute: async (_target, _id, batch, iteration) => {
-      batchesRun = Math.max(batchesRun, batch + 1);
+    execute: async (target, _id, batch, iteration, testFile) => {
+      if (!testFile) {
+        batchesRun = Math.max(batchesRun, batch + 1);
+      }
+      if (testFile && isOriginalCode(target)) {
+        return [{ name: `${testFile} :: flaky`, outcome: 'failed', reason: 'still flaky' }];
+      }
       return [{ name: 'bug.test.js :: flaky', outcome: iteration === 0 ? 'passed' : 'failed' }];
     },
   };

@@ -99,7 +99,7 @@ async function runCrash(phase: string): Promise<void> {
     };
     const batches = state.proofs.map((item) => item.batch_index)
       .sort((left, right) => left - right);
-    assert.deepEqual(batches, [0, 1]);
+    assert.deepEqual(batches, [0, 500000]);
     assert.ok(state.phases.every((item) => item.state === 'completed'));
     const worktrees = execFileSync(git, ['-C', directory, 'worktree', 'list', '--porcelain'], {
       encoding: 'utf8',

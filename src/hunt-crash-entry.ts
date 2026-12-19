@@ -1,6 +1,6 @@
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { Ledger } from './ledger.js';
 import { runHunt } from './hunt.js';
@@ -20,14 +20,17 @@ function waitForever(): Promise<void> {
 }
 
 const executor: Executor = {
-  execute: async (_target, _runId, batch, iteration, testFile) => {
+  execute: async (target, _runId, batch, iteration, testFile) => {
     if (!testFile) {
       event(`detect-${batch}-${iteration}`);
       return [{ name: 'bug.test.js :: flaky',
         outcome: iteration === 0 ? 'passed' : 'failed', reason: 'intermittent' }];
     }
+    if (parseInt(spawnSync('git', ['-C', target, 'rev-list', '--count', 'HEAD'], { encoding: 'utf8' }).stdout.trim()) === 1) {
+      return [{ name: `${testFile} :: flaky`, outcome: 'failed', reason: 'original code' }];
+    }
     event(`proof-${batch}-${iteration}`);
-    if (crashAt === 'prove' && batch === 1 && !existsSync('resume.flag')) {
+    if (crashAt === 'prove' && batch === 500000 && !existsSync('resume.flag')) {
       event('proof-waiting');
       await waitForever();
     }

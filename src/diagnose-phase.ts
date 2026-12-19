@@ -57,20 +57,27 @@ export async function diagnosePhase(
     const gateFeedback = previousGate?.verdict
       ? [`Previous SonarQube gate: ${previousGate.verdict}`] : [];
     const oldDiff = previousDiff(context, previousInspect?.commitId);
+    const reproducePhaseRecord = context.ledger.phase(context.id, flake.name, 'reproduce', attempt);
+    let reproduceResult: { scope?: string; condition?: string; failures?: number; runs?: number } = {};
+    try {
+      reproduceResult = reproducePhaseRecord?.verdict ? JSON.parse(reproducePhaseRecord.verdict) : {};
+    } catch {}
     const input = {
       testIdentity: flake.name,
-      failureCount: priorFailures.length > 0 ? priorFailures.length : flake.failed,
-      totalRuns: previousProof.length > 0 ? previousProof.length : flake.total,
+      failureCount: priorFailures.length > 0 ? priorFailures.length : reproduceResult.failures ?? flake.failed,
+      totalRuns: previousProof.length > 0 ? previousProof.length : reproduceResult.runs ?? flake.total,
       conditionRates: context.ledger.conditionCounts(context.id, flake.name).map((row) => ({
         condition: row.profile, failed: row.failed, total: row.total,
       })),
       failureMessages: [
+        `Control: failed ${reproduceResult.failures ?? flake.failed} of ${reproduceResult.runs ?? flake.total} runs under ${reproduceResult.condition ?? 'normal'} with scope ${reproduceResult.scope ?? 'file'}.`,
+        reproduceResult.scope === 'run' ? 'The test does not fail when it is run alone, so a passing single run proves nothing.' : '',
         ...context.ledger.failures(context.id, flake.name),
         ...priorFailures.map((item) => item.reason ?? 'test failed'),
         ...previousReview,
         ...gateFeedback,
         ...(oldDiff ? [`Previous diff:\n${oldDiff}`] : []),
-      ].slice(-20),
+      ].filter(Boolean).slice(-20),
       testSource: source,
       modules: await importedModules(source, sourcePath, context.target),
     };

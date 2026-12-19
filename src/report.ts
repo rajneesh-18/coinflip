@@ -37,15 +37,42 @@ function reportTest(ledger: Ledger, id: string, name: string): string[] {
   const inspect = phaseFor(phases, 'inspect');
   const gate = phaseFor(phases, 'gate');
   const publish = phaseFor(phases, 'publish');
+  const reproducePhaseRecord = phaseFor(phases, 'reproduce');
+  let reproduceResult: { scope?: string; condition?: string; failures?: number; runs?: number } = {};
+  try {
+    reproduceResult = reproducePhaseRecord?.verdict ? JSON.parse(reproducePhaseRecord.verdict) : {};
+  } catch {}
   const flags = [...new Set(phases.flatMap((phase) => phase.flags))];
   const flake = ledger.savedFlakes(id).find((item) => item.name === name);
   const shortName = name.split(' :: ').at(-1) ?? name;
   const rawCause = causeFor(phaseFor(phases, 'diagnose')).replace(/\s+/g, ' ');
   const cause = (rawCause.split(/(?<=[.!?])\s+/)[0] ?? rawCause).slice(0, 200);
   const lines = [`### ${shortName}`, `Cause: ${cause}`];
+  if (reproducePhaseRecord) {
+    const controlFailures = reproduceResult.failures ?? flake?.failed ?? 0;
+    const controlRuns = reproduceResult.runs ?? flake?.total ?? 0;
+    const controlCondition = reproduceResult.condition ?? 'normal';
+    const controlScope = reproduceResult.scope ?? 'file';
+    lines.push(`Control: the original failed ${controlFailures} of ${controlRuns} runs under ${controlCondition} with ${controlScope === 'run' ? 'all test files' : 'the file of the test'}.`);
+  }
   if (proof) {
-    lines.push(`Before: failed ${proof.beforeCount} of ${proof.beforeTotal || flake?.total || 0}.`);
-    lines.push(`After: failed ${proof.afterCount} of ${proof.afterTotal || run?.proveRuns || 0}.`);
+    let proofResult: { reason: string; condition: string; n: number; total: number } | undefined;
+    try {
+      proofResult = JSON.parse(proof.verdict);
+    } catch {}
+    if (proofResult) {
+      const p = (reproduceResult.runs ?? 0) > 0 ? (reproduceResult.failures ?? 0) / (reproduceResult.runs ?? 1) : 0;
+      const n = proofResult.n;
+      const chance = Math.min(100, Math.max(0.001, Math.pow(1 - p, n) * 100));
+      lines.push(`Proof: the repaired code failed ${proof.afterCount} of ${proofResult.total} runs (${n} under ${proofResult.condition} condition, ${proofResult.total - n} under normal condition).`);
+      lines.push(`A fix that does nothing would pass this with a chance of at most ${chance < 0.1 ? '0.1' : chance.toFixed(1)}%.`);
+    } else {
+      lines.push(`Proof: the repaired code failed ${proof.afterCount} of ${proof.afterTotal || run?.proveRuns || 0} runs under the same conditions.`);
+      const p = (reproduceResult.runs ?? 0) > 0 ? (reproduceResult.failures ?? 0) / (reproduceResult.runs ?? 1) : 0;
+      const n = proof.afterTotal || run?.proveRuns || 300;
+      const chance = Math.min(100, Math.max(0.001, Math.pow(1 - p, n) * 100));
+      lines.push(`A fix that does nothing would pass this with a chance of at most ${chance < 0.1 ? '0.1' : chance.toFixed(1)}%.`);
+    }
   } else {
     lines.push(`Before: failed ${flake?.failed ?? 0} of ${flake?.total ?? 0}.`);
     lines.push('After: not proved.');

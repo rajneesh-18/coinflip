@@ -92,6 +92,17 @@ export class Ledger {
         outcome TEXT NOT NULL, reason TEXT,
         PRIMARY KEY(run_id, test_name, attempt, batch_index, iteration, name)
       );
+      CREATE TABLE IF NOT EXISTS reproduce_batches (
+        run_id TEXT NOT NULL, test_name TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 1,
+        batch_index INTEGER NOT NULL, scope TEXT NOT NULL,
+        PRIMARY KEY(run_id, test_name, attempt, batch_index)
+      );
+      CREATE TABLE IF NOT EXISTS reproduce_results (
+        run_id TEXT NOT NULL, test_name TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 1,
+        batch_index INTEGER NOT NULL, iteration INTEGER NOT NULL, name TEXT NOT NULL,
+        outcome TEXT NOT NULL, reason TEXT, scope TEXT NOT NULL,
+        PRIMARY KEY(run_id, test_name, attempt, batch_index, iteration, name)
+      );
       CREATE TABLE IF NOT EXISTS results (
         run_id TEXT NOT NULL, batch_index INTEGER NOT NULL, iteration INTEGER NOT NULL,
         name TEXT NOT NULL, outcome TEXT NOT NULL, reason TEXT,
@@ -389,12 +400,69 @@ export class Ledger {
     }
   }
 
-  proofResults(id: string, testName: string, attempt = 1): TestResult[] {
+  proofResults(id: string, testName: string, attempt = 1): (TestResult & { batch: number })[] {
     return this.db.prepare(`
-      SELECT name, outcome, reason FROM proof_results
+      SELECT name, outcome, reason, batch_index AS batch FROM proof_results
+      WHERE run_id=? AND test_name=? AND attempt=?
+      ORDER BY batch_index, iteration, name COLLATE BINARY
+    `).all(id, testName, attempt) as unknown as (TestResult & { batch: number })[];
+  }
+
+  hasReproduceBatch(id: string, testName: string, attempt: number, batch: number, scope: string): boolean {
+    return Boolean(this.db.prepare(
+      'SELECT 1 FROM reproduce_batches WHERE run_id=? AND test_name=? AND attempt=? AND batch_index=? AND scope=?',
+    ).get(id, testName, attempt, batch, scope));
+  }
+
+  recordReproduceBatch(
+    id: string, testName: string, attempt: number, batch: number, scope: string, results: TestResult[][],
+  ): void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const inserted = this.db.prepare(
+        'INSERT OR IGNORE INTO reproduce_batches VALUES(?,?,?,?,?)',
+      ).run(id, testName, attempt, batch, scope);
+      if (inserted.changes) {
+        const put = this.db.prepare('INSERT INTO reproduce_results VALUES(?,?,?,?,?,?,?,?,?)');
+        results.forEach((items, iteration) => items.forEach((result) => {
+          put.run(id, testName, attempt, batch, iteration, result.name, result.outcome,
+            result.reason?.slice(0, 2000) ?? null, scope);
+        }));
+      }
+      this.db.exec('COMMIT');
+      this.recordActivity(id);
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  reproduceResults(id: string, testName: string, attempt = 1, scope?: string): TestResult[] {
+    if (scope) {
+      return this.db.prepare(`
+        SELECT name, outcome, reason FROM reproduce_results
+        WHERE run_id=? AND test_name=? AND attempt=? AND scope=?
+        ORDER BY batch_index, iteration, name COLLATE BINARY
+      `).all(id, testName, attempt, scope) as unknown as TestResult[];
+    }
+    return this.db.prepare(`
+      SELECT name, outcome, reason FROM reproduce_results
       WHERE run_id=? AND test_name=? AND attempt=?
       ORDER BY batch_index, iteration, name COLLATE BINARY
     `).all(id, testName, attempt) as unknown as TestResult[];
+  }
+
+  hasFailedBefore(id: string, testName: string): boolean {
+    const row = this.db.prepare(`
+      SELECT 1 FROM (
+        SELECT name, outcome FROM results WHERE run_id=?
+        UNION ALL
+        SELECT name, outcome FROM reproduce_results WHERE run_id=?
+        UNION ALL
+        SELECT name, outcome FROM monitoring_results WHERE run_id=?
+      ) WHERE name=? AND outcome='failed' LIMIT 1
+    `).get(id, id, id, testName);
+    return Boolean(row);
   }
 
   setPhase(id: string, record: PhaseRecord): void {
