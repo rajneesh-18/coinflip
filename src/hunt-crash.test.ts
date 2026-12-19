@@ -4,6 +4,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { requireProgram } from './program-path.js';
 
 const git = requireProgram('git');
@@ -152,41 +153,43 @@ async function runCrash(phase: string): Promise<void> {
   }
 }
 
+async function closed(child: ReturnType<typeof launch>): Promise<{ code: number | null; signal: string | null }> {
+  const timer = setTimeout(() => child.kill('SIGKILL'), 30_000);
+  try {
+    return await new Promise((done) =>
+      child.once('close', (code, signal) => done({ code, signal })));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function runMonitoringCrash(): Promise<void> {
   const { directory, record, id } = await setupDirectory('monitoring');
-  // First child gets COINFLIP_TEST_CRASH_AFTER_MONITORING=0
-  let child = launch(directory, id, 'monitoring', record, { COINFLIP_TEST_CRASH_AFTER_MONITORING: '0' });
-  
-  // Wait for it to be killed (SIGKILL)
-  await new Promise<void>((done) => child.once('close', (code, signal) => {
-      assert.equal(signal, 'SIGKILL');
-      done();
-  }));
-  
-  // Write resume.flag
-  await writeFile(join(directory, 'resume.flag'), 'resume');
-  
-  // Start fresh process without the variable
-  child = launch(directory, id, 'monitoring', record);
-  const code = await new Promise<number | null>((done) => child.once('close', done));
-  assert.equal(code, 0);
-
-  const events = (await readFile(record, 'utf8')).trim().split('\n');
-  const database = resolve(directory, '.coinflip', 'ledger.sqlite');
-  const output = execFileSync(process.execPath, ['-e', `
-      const { DatabaseSync } = require('node:sqlite');
-      const db = new DatabaseSync(${JSON.stringify(database)});
-      console.log(JSON.stringify({
-        monitoring: db.prepare('SELECT batch_index, iteration, name FROM monitoring_results '
-          + 'GROUP BY branch, batch_index, iteration, name HAVING COUNT(*) > 1').all()
-      })); db.close();
-    `], { encoding: 'utf8' });
-  const state = JSON.parse(output) as {
-      monitoring: Array<any>;
-  };
-  assert.equal(state.monitoring.length, 0, 'no duplicates in monitoring_results');
-  
-  await rm(directory, { recursive: true, force: true });
+  try {
+    const first = await closed(launch(directory, id, 'monitoring', record,
+      { COINFLIP_TEST_CRASH_AFTER_MONITORING: '0' }));
+    assert.equal(first.signal, 'SIGKILL');
+    await writeFile(join(directory, 'resume.flag'), 'resume');
+    const second = await closed(launch(directory, id, 'monitoring', record));
+    assert.equal(second.code, 0);
+    const events = (await readFile(record, 'utf8')).trim().split('\n');
+    assert.equal(events.filter((event) => event === 'detect-0-0').length, 3,
+      'detection, original and repaired code: batch 0 was not run again');
+    const db = new DatabaseSync(resolve(directory, '.coinflip', 'ledger.sqlite'));
+    try {
+      const batches = (db.prepare('SELECT DISTINCT batch_index AS batch FROM monitoring_results ORDER BY batch_index')
+        .all() as Array<{ batch: number }>).map((row) => row.batch);
+      assert.ok(batches.length >= 2, 'monitoring went on after the crash');
+      assert.deepEqual(batches, batches.map((_batch, index) => index), 'no gap in the batches');
+      const twice = db.prepare('SELECT COUNT(*) AS n FROM monitoring_results '
+        + 'GROUP BY branch, batch_index, iteration, name HAVING COUNT(*) > 1').all();
+      assert.equal(twice.length, 0, 'no result is stored twice');
+    } finally {
+      db.close();
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 }
 
 test('hunt crash recovery survives SIGKILL while monitoring', async () => {

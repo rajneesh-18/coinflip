@@ -64,13 +64,13 @@ test('report handles reproduce and proof outcomes', async () => {
     ledger.setPhase('rep-test', {
       testName: 'f.test.js', phase: 'prove', state: 'completed',
       attempts: 1, beforeCount: 0, afterCount: 0,
-      verdict: JSON.stringify({ failingRuns: 0, normalRuns: 2, condition: 'c' }),
+      verdict: JSON.stringify({ failingRuns: 2, normalRuns: 1, condition: 'c' }),
       flags: [], model: 'none', durationMs: 1,
     });
     const report = await readFile(await writeReport(ledger, 'rep-test'), 'utf8');
     assert.match(report, /Control: the original failed 1 of 2 runs under c with all test files\./);
-    assert.match(report, /Proof: the repaired code failed 0 of 2 runs \(0 under c condition, 2 under normal condition\)\./);
-    assert.doesNotMatch(report, /A fix that does nothing/);
+    assert.match(report, /Proof: the repaired code failed 0 of 3 runs \(2 under c condition, 1 under normal condition\)\./);
+    assert.match(report, /A fix that does nothing would pass this with a chance of about 25\.0%\./);
   } finally {
     ledger.close();
     process.chdir(original);
@@ -182,9 +182,7 @@ test('report proof details', async () => {
   const ledger = new Ledger(join(directory, 'ledger.sqlite'));
   try {
     process.chdir(directory);
-    ledger.createRun('proof-test', '.', 'commit', false, 1, 2, { kind: 'hunt' });
-    ledger.setFlakes('proof-test', [{ name: 'f.test.js', failed: 1, total: 2 }]);
-    
+
     // 2. Failed control ("could not reproduce", no chance line)
     ledger.createRun('failed-control', '.', 'commit', false, 1, 2, { kind: 'hunt' });
     ledger.setFlakes('failed-control', [{ name: 'f.test.js', failed: 1, total: 2 }]);
@@ -204,7 +202,7 @@ test('report proof details', async () => {
     ledger.setPhase('passed-proof', {
       testName: 'f.test.js', phase: 'reproduce', state: 'completed',
       attempts: 1, beforeCount: 9, afterCount: 0,
-      verdict: JSON.stringify({ condition: 'c', failures: 9, runs: 10 }),
+      verdict: JSON.stringify({ scope: 'file', condition: 'c', failures: 9, runs: 10 }),
       flags: [], model: 'none', durationMs: 1,
     });
     ledger.setPhase('passed-proof', {
@@ -214,6 +212,7 @@ test('report proof details', async () => {
       flags: [], model: 'none', durationMs: 1,
     });
     report = await makeLedgerReport(ledger, 'passed-proof');
+    assert.match(report, /Control: the original failed 9 of 10 runs under c with the file of the test\./);
     assert.match(report, /A fix that does nothing would pass this with a chance of less than 0\.1%/);
 
     // 4. Failed proof (state 'failed', afterCount 1: no chance line)
@@ -232,6 +231,24 @@ test('report proof details', async () => {
       flags: [], model: 'none', durationMs: 1,
     });
     report = await makeLedgerReport(ledger, 'failed-proof');
+    assert.doesNotMatch(report, /A fix that does nothing/);
+
+    // 4b. Failed proof (state 'failed', afterCount 0)
+    ledger.createRun('failed-proof-2', '.', 'commit', false, 1, 2, { kind: 'hunt' });
+    ledger.setFlakes('failed-proof-2', [{ name: 'f.test.js', failed: 1, total: 2 }]);
+    ledger.setPhase('failed-proof-2', {
+      testName: 'f.test.js', phase: 'reproduce', state: 'completed',
+      attempts: 1, beforeCount: 1, afterCount: 0,
+      verdict: JSON.stringify({ condition: 'c', failures: 1, runs: 2 }),
+      flags: [], model: 'none', durationMs: 1,
+    });
+    ledger.setPhase('failed-proof-2', {
+      testName: 'f.test.js', phase: 'prove', state: 'failed',
+      attempts: 1, beforeCount: 1, afterCount: 0,
+      verdict: JSON.stringify({ failingRuns: 20, normalRuns: 10, condition: 'c' }),
+      flags: [], model: 'none', durationMs: 1,
+    });
+    report = await makeLedgerReport(ledger, 'failed-proof-2');
     assert.doesNotMatch(report, /A fix that does nothing/);
 
     // 6. Too rare
@@ -258,6 +275,9 @@ test('report proof details', async () => {
     report = await makeLedgerReport(ledger, 'old-ledger');
     assert.match(report, /Before: failed 1/);
     assert.match(report, /After: failed 0/);
+    assert.doesNotMatch(report, /Control:/);
+    assert.doesNotMatch(report, /Proof:/);
+    assert.doesNotMatch(report, /A fix that does nothing/);
 
     // 8. Monitoring
     ledger.createRun('monitoring-test', '.', 'commit', false, 1, 2, { kind: 'hunt' });
@@ -269,22 +289,21 @@ test('report proof details', async () => {
     // Simulate infrastructure loss for repaired
     ledger.recordMonitoringBatch('monitoring-test', 1, [
         { branch: 'original', rows: [] },
-        { branch: 'm.test.js', rows: [[{ name: 'm.test.js', outcome: 'infrastructure' }]] }
+        { branch: 'm.test.js', rows: [[{ name: '__infrastructure__', outcome: 'infrastructure' as any }]] }
     ]);
     
     report = await makeLedgerReport(ledger, 'monitoring-test');
-    assert.match(report, /original failed 2 of 2, repaired no completed runs/);
-    
-    // No completed runs
-    ledger.createRun('no-completed', '.', 'commit', false, 1, 2, { kind: 'hunt' });
-    // Make sure we have no flakes to avoid printing test names
-    ledger.setFlakes('no-completed', []);
-    ledger.recordMonitoringBatch('no-completed', 0, [
-        { branch: 'original', rows: [] },
-        { branch: 'original', rows: [] }
+    assert.match(report, /original failed 2 of 2, repaired no completed runs \(1 runs lost to infrastructure\)\./);
+
+    // Add one run where the repaired branch has 2 passed rows of the test and one '__infrastructure__' row
+    ledger.createRun('infrastructure-test-2', '.', 'commit', false, 1, 2, { kind: 'hunt' });
+    ledger.setFlakes('infrastructure-test-2', [{ name: 'm.test.js', failed: 0, total: 0 }]);
+    ledger.recordMonitoringBatch('infrastructure-test-2', 0, [
+        { branch: 'original', rows: [[{ name: 'm.test.js', outcome: 'failed' }, { name: 'm.test.js', outcome: 'failed' }]] },
+        { branch: 'm.test.js', rows: [[{ name: 'm.test.js', outcome: 'passed' }, { name: 'm.test.js', outcome: 'passed' }, { name: '__infrastructure__', outcome: 'infrastructure' as any }]] }
     ]);
-    report = await makeLedgerReport(ledger, 'no-completed');
-    assert.match(report, /Run facts/);
+    report = await makeLedgerReport(ledger, 'infrastructure-test-2');
+    assert.match(report, /repaired failed 0 of 2 \(1 runs lost to infrastructure\)\./);
 
   } finally {
     ledger.close();
