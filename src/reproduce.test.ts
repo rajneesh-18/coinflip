@@ -103,3 +103,59 @@ test('proof calculation handles too rare to prove as needs_you', async () => {
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test('a test that fails in every tenth run gives 3 failures of 30 runs', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'coinflip-every-tenth-'));
+  const ledger = new Ledger(join(directory, 'ledger.sqlite'));
+  ledger.createRun('tenth', directory, 'commit', false, 1, 10);
+  try {
+    let callCount = 0;
+    const executor = {
+      execute: async () => {
+        callCount += 1;
+        const fail = callCount % 10 === 0;
+        return [{ name: 'bug.test.js :: flaky', outcome: fail ? 'failed' as const : 'passed' as const, reason: fail ? 'failed' : undefined }];
+      },
+    };
+    const result = await reproduceTest({
+      id: 'tenth', testName: 'bug.test.js :: flaky', testFile: 'bug.test.js',
+      target: directory, batchSize: 1, ledger, executor,
+    });
+    assert.equal(result.succeeded, true);
+    assert.equal(result.failures, 3);
+    assert.equal(result.runs, 30);
+  } finally {
+    ledger.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('a second call on the same ledger runs no batch again', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'coinflip-second-call-'));
+  const ledger = new Ledger(join(directory, 'ledger.sqlite'));
+  ledger.createRun('second', directory, 'commit', false, 1, 3);
+  try {
+    let calls = 0;
+    const executor = {
+      execute: async () => {
+        calls += 1;
+        return [{ name: 'bug.test.js :: flaky', outcome: 'failed' as const, reason: 'failed' }];
+      },
+    };
+    const result1 = await reproduceTest({
+      id: 'second', testName: 'bug.test.js :: flaky', testFile: 'bug.test.js',
+      target: directory, batchSize: 3, ledger, executor,
+    });
+    assert.equal(result1.succeeded, true);
+    const callsAfterFirst = calls;
+    const result2 = await reproduceTest({
+      id: 'second', testName: 'bug.test.js :: flaky', testFile: 'bug.test.js',
+      target: directory, batchSize: 3, ledger, executor,
+    });
+    assert.equal(result2.succeeded, true);
+    assert.equal(calls, callsAfterFirst);
+  } finally {
+    ledger.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

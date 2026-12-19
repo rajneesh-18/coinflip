@@ -117,3 +117,121 @@ test('proof batches are recorded once and ignore previously flaky neighbors', as
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test('3 failures in 30 runs with proveRuns 3 is too rare to prove and the executor is never called', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'coinflip-rare-prove-'));
+  const ledger = new Ledger(join(directory, 'ledger.sqlite'));
+  ledger.createRun('rare-prove', directory, 'commit', false, 1, 1);
+  ledger.setPhase('rare-prove', {
+    testName: 'a.test.js :: flaky', phase: 'reproduce', state: 'completed', attempts: 1,
+    beforeCount: 1, afterCount: 3, verdict: JSON.stringify({ succeeded: true, scope: 'file', condition: 'normal', failures: 3, runs: 30 }),
+    flags: [], model: 'none', durationMs: 0,
+  });
+  try {
+    let executorCalls = 0;
+    const result = await proveFix({
+      id: 'rare-prove', testName: 'a.test.js :: flaky', testFile: 'a.test.js',
+      target: directory, proveRuns: 3, batchSize: 1, ledger, originalFlakes: new Set(),
+      executor: {
+        execute: async () => {
+          executorCalls += 1;
+          return [{ name: 'a.test.js :: flaky', outcome: 'passed' }];
+        },
+      },
+    });
+    assert.equal(result.passed, false);
+    assert.equal(result.reason, 'too rare to prove');
+    assert.equal(executorCalls, 0);
+  } finally {
+    ledger.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('3 in 10 with proveRuns 30 makes exactly 20 runs under reproducing condition and 10 under normal', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'coinflip-prove-dist-'));
+  const ledger = new Ledger(join(directory, 'ledger.sqlite'));
+  ledger.createRun('dist', directory, 'commit', false, 1, 1);
+  ledger.setPhase('dist', {
+    testName: 'a.test.js :: flaky', phase: 'reproduce', state: 'completed', attempts: 1,
+    beforeCount: 1, afterCount: 3, verdict: JSON.stringify({ succeeded: true, scope: 'file', condition: 'normal', failures: 3, runs: 10 }),
+    flags: [], model: 'none', durationMs: 0,
+  });
+  try {
+    const result = await proveFix({
+      id: 'dist', testName: 'a.test.js :: flaky', testFile: 'a.test.js',
+      target: directory, proveRuns: 30, batchSize: 10, ledger, originalFlakes: new Set(),
+      executor: {
+        execute: async () => [{ name: 'a.test.js :: flaky', outcome: 'passed' }],
+      },
+    });
+    assert.equal(result.passed, true);
+    assert.equal(result.failingRuns, 20);
+    assert.equal(result.normalRuns, 10);
+    assert.equal(result.runs, 30);
+  } finally {
+    ledger.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('one infrastructure iteration is made up and the proof still passes', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'coinflip-infra-made-up-'));
+  const ledger = new Ledger(join(directory, 'ledger.sqlite'));
+  ledger.createRun('infra', directory, 'commit', false, 1, 1);
+  ledger.setPhase('infra', {
+    testName: 'a.test.js :: flaky', phase: 'reproduce', state: 'completed', attempts: 1,
+    beforeCount: 1, afterCount: 1, verdict: JSON.stringify({ succeeded: true, scope: 'file', condition: 'normal', failures: 9, runs: 10 }),
+    flags: [], model: 'none', durationMs: 0,
+  });
+  try {
+    const result = await proveFix({
+      id: 'infra', testName: 'a.test.js :: flaky', testFile: 'a.test.js',
+      target: directory, proveRuns: 3, batchSize: 2, ledger, originalFlakes: new Set(),
+      executor: {
+        execute: async (_target, _id, batch, iteration) => {
+          if (batch === 0 && iteration === 0) {
+            throw new Error('infrastructure timeout');
+          }
+          return [{ name: 'a.test.js :: flaky', outcome: 'passed' }];
+        },
+      },
+    });
+    assert.equal(result.passed, true);
+    assert.equal(result.runs, 3);
+  } finally {
+    ledger.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('an unchanged fix whose test fails only when no test file is given is rejected on attempt 1 and on attempt 2', async () => {
+  for (const attempt of [1, 2]) {
+    const directory = mkdtempSync(join(tmpdir(), `coinflip-no-test-file-${attempt}-`));
+    const ledger = new Ledger(join(directory, 'ledger.sqlite'));
+    ledger.createRun(`no-test-file-${attempt}`, directory, 'commit', false, attempt, 3);
+    ledger.setPhase(`no-test-file-${attempt}`, {
+      testName: 'bug.test.js :: flaky', phase: 'reproduce', state: 'completed', attempts: 1,
+      beforeCount: 1, afterCount: 3, verdict: JSON.stringify({ succeeded: true, scope: 'run', condition: 'normal', failures: 3, runs: 100 }),
+      flags: [], model: 'none', durationMs: 0,
+    });
+    try {
+      const result = await proveFix({
+        id: `no-test-file-${attempt}`, attempt, testName: 'bug.test.js :: flaky', testFile: 'bug.test.js',
+        target: directory, proveRuns: 10, batchSize: 1, ledger, originalFlakes: new Set(),
+        executor: {
+          execute: async (_target, _id, _batch, _iteration, testFile) => {
+            if (!testFile) {
+              return [{ name: 'bug.test.js :: flaky', outcome: 'failed' }];
+            }
+            return [{ name: 'bug.test.js :: flaky', outcome: 'passed' }];
+          },
+        },
+      });
+      assert.equal(result.passed, false);
+    } finally {
+      ledger.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }
+});
