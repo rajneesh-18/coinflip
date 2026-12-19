@@ -5,13 +5,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Ledger } from './ledger.js';
 import { writeReport } from './report.js';
+import { withReportLedger, setReproduced, setProof } from './test-helpers.js';
 
 test('report uses ledger outcomes and does not claim unproved fixes', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'coinflip-report-'));
-  const original = process.cwd();
-  const ledger = new Ledger(join(directory, 'ledger.sqlite'));
-  try {
-    process.chdir(directory);
+  await withReportLedger(async ({ ledger }) => {
     ledger.createRun('report-test', '.', 'commit', false, 1, 2, {
       kind: 'hunt', proveRuns: 300, startedAt: Date.now(),
     });
@@ -40,69 +37,35 @@ test('report uses ledger outcomes and does not claim unproved fixes', async () =
     assert.match(report, /Outcome: needs human attention/);
     assert.ok(report.includes('Crashes survived (resumes): 1.'));
     assert.doesNotMatch(report, /Outcome: fixed\./);
-  } finally {
-    ledger.close();
-    process.chdir(original);
-    await rm(directory, { recursive: true, force: true });
-  }
+  });
 });
 
 test('report handles reproduce and proof outcomes', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'coinflip-report-reproduce-'));
-  const original = process.cwd();
-  const ledger = new Ledger(join(directory, 'ledger.sqlite'));
-  try {
-    process.chdir(directory);
+  await withReportLedger(async ({ ledger }) => {
     ledger.createRun('rep-test', '.', 'commit', false, 1, 2, { kind: 'hunt' });
     ledger.setFlakes('rep-test', [{ name: 'f.test.js', failed: 1, total: 2 }]);
-    ledger.setPhase('rep-test', {
-      testName: 'f.test.js', phase: 'reproduce', state: 'completed',
-      attempts: 1, beforeCount: 1, afterCount: 0,
-      verdict: JSON.stringify({ scope: 'run', condition: 'c', failures: 1, runs: 2 }),
-      flags: [], model: 'none', durationMs: 1,
-    });
-    ledger.setPhase('rep-test', {
-      testName: 'f.test.js', phase: 'prove', state: 'completed',
-      attempts: 1, beforeCount: 0, afterCount: 0,
-      verdict: JSON.stringify({ failingRuns: 2, normalRuns: 1, condition: 'c' }),
-      flags: [], model: 'none', durationMs: 1,
-    });
+    setReproduced(ledger, 'rep-test', 'f.test.js', { scope: 'run', condition: 'c', failures: 1, runs: 2 });
+    setProof(ledger, 'rep-test', 'f.test.js', 'completed', 0, { failingRuns: 2, normalRuns: 1, condition: 'c' });
     const report = await readFile(await writeReport(ledger, 'rep-test'), 'utf8');
     assert.match(report, /Control: the original failed 1 of 2 runs under c with all test files\./);
     assert.match(report, /Proof: the repaired code failed 0 of 3 runs \(2 under c condition, 1 under normal condition\)\./);
     assert.match(report, /A fix that does nothing would pass this with a chance of about 25\.0%\./);
-  } finally {
-    ledger.close();
-    process.chdir(original);
-    await rm(directory, { recursive: true, force: true });
-  }
+  });
 });
 
 test('report identifies a passing test-only fix as needing bug review', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'coinflip-report-test-only-'));
-  const original = process.cwd();
-  const ledger = new Ledger(join(directory, 'ledger.sqlite'));
-  try {
-    process.chdir(directory);
+  await withReportLedger(async ({ ledger }) => {
     ledger.createRun('test-only', '.', 'commit', false, 1, 2, { kind: 'hunt' });
     ledger.setFlakes('test-only', [{ name: 'flaky.test.js', failed: 1, total: 2 }]);
     ledger.setOutcome('test-only', 'flaky.test.js', 'fixed_in_test_code');
     const report = await readFile(await writeReport(ledger, 'test-only'), 'utf8');
     assert.match(report, /Outcome: fixed in test code; check for a hidden bug\./);
     assert.match(report, /0 fixed, 1 fixed in test code, check that no bug is hidden/);
-  } finally {
-    ledger.close();
-    process.chdir(original);
-    await rm(directory, { recursive: true, force: true });
-  }
+  });
 });
 
 test('report says no flakes were found when the detection ledger is empty', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'coinflip-report-empty-'));
-  const original = process.cwd();
-  const ledger = new Ledger(join(directory, 'ledger.sqlite'));
-  try {
-    process.chdir(directory);
+  await withReportLedger(async ({ ledger }) => {
     ledger.createRun('empty', '.', 'commit', false, 1, 2, {
       kind: 'hunt', proveRuns: 300, startedAt: Date.now(),
     });
@@ -112,19 +75,11 @@ test('report says no flakes were found when the detection ledger is empty', asyn
     const report = await readFile(path, 'utf8');
     assert.match(report, /^# No flakes were found\./);
     assert.match(report, /1 stable tests had no failures/);
-  } finally {
-    ledger.close();
-    process.chdir(original);
-    await rm(directory, { recursive: true, force: true });
-  }
+  });
 });
 
 test('report cuts cause to first sentence across line breaks and includes evidence and zero failures fact', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'coinflip-report-cause-'));
-  const original = process.cwd();
-  const ledger = new Ledger(join(directory, 'ledger.sqlite'));
-  try {
-    process.chdir(directory);
+  await withReportLedger(async ({ ledger }) => {
     ledger.createRun('cause-test', '.', 'commit', false, 1, 2, {
       kind: 'hunt', proveRuns: 300, startedAt: Date.now(),
     });
@@ -141,19 +96,11 @@ test('report cuts cause to first sentence across line breaks and includes eviden
     assert.doesNotMatch(report, /Second sentence/);
     assert.match(report, /Evidence: some evidence/);
     assert.match(report, /Zero failures in 300 runs means a failure rate probably below 0\.01 \(95% confidence\), not zero\./);
-  } finally {
-    ledger.close();
-    process.chdir(original);
-    await rm(directory, { recursive: true, force: true });
-  }
+  });
 });
 
 test('report uses monitoring stats as before-count when flake is not in savedFlakes', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'coinflip-report-monitoring-'));
-  const original = process.cwd();
-  const ledger = new Ledger(join(directory, 'ledger.sqlite'));
-  try {
-    process.chdir(directory);
+  await withReportLedger(async ({ ledger }) => {
     ledger.createRun('m-test', '.', 'commit', false, 1, 2, { kind: 'hunt' });
     // Simulate monitoring flake
     ledger.recordMonitoringBatch('m-test', 0, [
@@ -165,11 +112,7 @@ test('report uses monitoring stats as before-count when flake is not in savedFla
     
     const report = await readFile(await writeReport(ledger, 'm-test'), 'utf8');
     assert.match(report, /Before: failed 2 of 3\./);
-  } finally {
-    ledger.close();
-    process.chdir(original);
-    await rm(directory, { recursive: true, force: true });
-  }
+  });
 });
 
 async function makeLedgerReport(ledger: Ledger, runId: string): Promise<string> {
@@ -177,21 +120,12 @@ async function makeLedgerReport(ledger: Ledger, runId: string): Promise<string> 
 }
 
 test('report proof details', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'coinflip-report-proof-'));
-  const original = process.cwd();
-  const ledger = new Ledger(join(directory, 'ledger.sqlite'));
-  try {
-    process.chdir(directory);
+  await withReportLedger(async ({ ledger }) => {
 
     // 2. Failed control ("could not reproduce", no chance line)
     ledger.createRun('failed-control', '.', 'commit', false, 1, 2, { kind: 'hunt' });
     ledger.setFlakes('failed-control', [{ name: 'f.test.js', failed: 1, total: 2 }]);
-    ledger.setPhase('failed-control', {
-      testName: 'f.test.js', phase: 'reproduce', state: 'failed',
-      attempts: 1, beforeCount: 1, afterCount: 0,
-      verdict: JSON.stringify({}),
-      flags: [], model: 'none', durationMs: 1,
-    });
+    setReproduced(ledger, 'failed-control', 'f.test.js', {}, { state: 'failed' });
     let report = await makeLedgerReport(ledger, 'failed-control');
     assert.match(report, /Control: could not reproduce/);
     assert.doesNotMatch(report, /A fix that does nothing/);
@@ -199,18 +133,8 @@ test('report proof details', async () => {
     // 3. Passed proof below 0.1% (control 9 of 10, failingRuns 20, normalRuns 10: "a chance of less than 0.1%")
     ledger.createRun('passed-proof', '.', 'commit', false, 1, 2, { kind: 'hunt' });
     ledger.setFlakes('passed-proof', [{ name: 'f.test.js', failed: 9, total: 10 }]);
-    ledger.setPhase('passed-proof', {
-      testName: 'f.test.js', phase: 'reproduce', state: 'completed',
-      attempts: 1, beforeCount: 9, afterCount: 0,
-      verdict: JSON.stringify({ scope: 'file', condition: 'c', failures: 9, runs: 10 }),
-      flags: [], model: 'none', durationMs: 1,
-    });
-    ledger.setPhase('passed-proof', {
-      testName: 'f.test.js', phase: 'prove', state: 'completed',
-      attempts: 1, beforeCount: 9, afterCount: 0,
-      verdict: JSON.stringify({ failingRuns: 20, normalRuns: 10, condition: 'c' }),
-      flags: [], model: 'none', durationMs: 1,
-    });
+    setReproduced(ledger, 'passed-proof', 'f.test.js', { scope: 'file', condition: 'c', failures: 9, runs: 10 });
+    setProof(ledger, 'passed-proof', 'f.test.js', 'completed', 0, { failingRuns: 20, normalRuns: 10, condition: 'c' });
     report = await makeLedgerReport(ledger, 'passed-proof');
     assert.match(report, /Control: the original failed 9 of 10 runs under c with the file of the test\./);
     assert.match(report, /A fix that does nothing would pass this with a chance of less than 0\.1%/);
@@ -218,48 +142,23 @@ test('report proof details', async () => {
     // 4. Failed proof (state 'failed', afterCount 1: no chance line)
     ledger.createRun('failed-proof', '.', 'commit', false, 1, 2, { kind: 'hunt' });
     ledger.setFlakes('failed-proof', [{ name: 'f.test.js', failed: 1, total: 2 }]);
-    ledger.setPhase('failed-proof', {
-      testName: 'f.test.js', phase: 'reproduce', state: 'completed',
-      attempts: 1, beforeCount: 1, afterCount: 0,
-      verdict: JSON.stringify({ condition: 'c', failures: 1, runs: 2 }),
-      flags: [], model: 'none', durationMs: 1,
-    });
-    ledger.setPhase('failed-proof', {
-      testName: 'f.test.js', phase: 'prove', state: 'failed',
-      attempts: 1, beforeCount: 1, afterCount: 1,
-      verdict: JSON.stringify({ failingRuns: 20, normalRuns: 10, condition: 'c' }),
-      flags: [], model: 'none', durationMs: 1,
-    });
+    setReproduced(ledger, 'failed-proof', 'f.test.js', { condition: 'c', failures: 1, runs: 2 });
+    setProof(ledger, 'failed-proof', 'f.test.js', 'failed', 1, { failingRuns: 20, normalRuns: 10, condition: 'c' });
     report = await makeLedgerReport(ledger, 'failed-proof');
     assert.doesNotMatch(report, /A fix that does nothing/);
 
     // 4b. Failed proof (state 'failed', afterCount 0)
     ledger.createRun('failed-proof-2', '.', 'commit', false, 1, 2, { kind: 'hunt' });
     ledger.setFlakes('failed-proof-2', [{ name: 'f.test.js', failed: 1, total: 2 }]);
-    ledger.setPhase('failed-proof-2', {
-      testName: 'f.test.js', phase: 'reproduce', state: 'completed',
-      attempts: 1, beforeCount: 1, afterCount: 0,
-      verdict: JSON.stringify({ condition: 'c', failures: 1, runs: 2 }),
-      flags: [], model: 'none', durationMs: 1,
-    });
-    ledger.setPhase('failed-proof-2', {
-      testName: 'f.test.js', phase: 'prove', state: 'failed',
-      attempts: 1, beforeCount: 1, afterCount: 0,
-      verdict: JSON.stringify({ failingRuns: 20, normalRuns: 10, condition: 'c' }),
-      flags: [], model: 'none', durationMs: 1,
-    });
+    setReproduced(ledger, 'failed-proof-2', 'f.test.js', { condition: 'c', failures: 1, runs: 2 });
+    setProof(ledger, 'failed-proof-2', 'f.test.js', 'failed', 0, { failingRuns: 20, normalRuns: 10, condition: 'c' });
     report = await makeLedgerReport(ledger, 'failed-proof-2');
     assert.doesNotMatch(report, /A fix that does nothing/);
 
     // 6. Too rare
     ledger.createRun('too-rare', '.', 'commit', false, 1, 2, { kind: 'hunt' });
     ledger.setFlakes('too-rare', [{ name: 'f.test.js', failed: 0, total: 2 }]);
-    ledger.setPhase('too-rare', {
-      testName: 'f.test.js', phase: 'prove', state: 'completed',
-      attempts: 1, beforeCount: 0, afterCount: 0,
-      verdict: JSON.stringify({ reason: 'too rare to prove' }),
-      flags: [], model: 'none', durationMs: 1,
-    });
+    setProof(ledger, 'too-rare', 'f.test.js', 'completed', 0, { reason: 'too rare to prove' });
     report = await makeLedgerReport(ledger, 'too-rare');
     assert.match(report, /Proof: not run, the failure is too rare to prove a fix\./);
 
@@ -304,10 +203,5 @@ test('report proof details', async () => {
     ]);
     report = await makeLedgerReport(ledger, 'infrastructure-test-2');
     assert.match(report, /repaired failed 0 of 2 \(1 runs lost to infrastructure\)\./);
-
-  } finally {
-    ledger.close();
-    process.chdir(original);
-    await rm(directory, { recursive: true, force: true });
-  }
+  });
 });
