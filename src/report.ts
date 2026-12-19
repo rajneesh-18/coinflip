@@ -16,25 +16,13 @@ function phaseFor(phases: PhaseRecord[], name: string): PhaseRecord | undefined 
 }
 
 function causeFor(phase: PhaseRecord | undefined): string {
-  try {
-    const value = JSON.parse(phase?.verdict ?? '{}') as {
-      diagnosis?: { cause?: string; evidence?: string[] };
-    };
-    return value.diagnosis?.cause ?? 'cause not recorded';
-  } catch {
-    return 'cause not recorded';
-  }
+  const value = parseVerdict<{ diagnosis?: { cause?: string; evidence?: string[] } }>(phase?.verdict) ?? {};
+  return value.diagnosis?.cause ?? 'cause not recorded';
 }
 
 function evidenceFor(phase: PhaseRecord | undefined): string {
-  try {
-    const value = JSON.parse(phase?.verdict ?? '{}') as {
-      diagnosis?: { evidence?: string[] };
-    };
-    return value.diagnosis?.evidence?.join('; ') ?? 'no evidence recorded';
-  } catch {
-    return 'no evidence recorded';
-  }
+  const value = parseVerdict<{ diagnosis?: { evidence?: string[] } }>(phase?.verdict) ?? {};
+  return value.diagnosis?.evidence?.join('; ') ?? 'no evidence recorded';
 }
 
 
@@ -50,6 +38,9 @@ function reportTest(ledger: Ledger, id: string, name: string): string[] {
   const reproduceResult = parseVerdict<{ scope?: string; condition?: string; failures?: number; runs?: number }>(reproducePhaseRecord?.verdict);
   const flags = [...new Set(phases.flatMap((phase) => phase.flags))];
   const flake = ledger.savedFlakes(id).find((item) => item.name === name);
+  const monitoringFlake = ledger.monitoringFlakes(id).find((item) => item.name === name);
+  const beforeFailed = (flake?.total ?? 0) > 0 ? flake!.failed : monitoringFlake?.failed ?? flake?.failed ?? 0;
+  const beforeTotal = (flake?.total ?? 0) > 0 ? flake!.total : monitoringFlake?.total ?? flake?.total ?? 0;
   const shortName = name.split(' :: ').at(-1) ?? name;
   const rawCause = causeFor(phaseFor(phases, 'diagnose')).replace(/\s+/g, ' ');
   const cause = (rawCause.split(/(?<=[.!?])\s+/)[0] ?? rawCause).slice(0, 200);
@@ -66,31 +57,25 @@ function reportTest(ledger: Ledger, id: string, name: string): string[] {
     }
   }
   if (proof) {
-    const proofResult = parseVerdict<{ reason?: string; condition?: string; n?: number; total?: number }>(proof.verdict);
+    const proofResult = parseVerdict<{ reason?: string; condition?: string; failingRuns?: number; normalRuns?: number; }>(proof.verdict);
     if (proofResult?.reason === 'too rare to prove') {
       lines.push('Proof: not run, the failure is too rare to prove a fix.');
-    } else if (proofResult) {
-      const p = (reproduceResult?.runs ?? 0) > 0 ? (reproduceResult!.failures ?? 0) / (reproduceResult!.runs ?? 1) : 0;
-      const n = proofResult.n ?? 0;
-      const total = proofResult.total ?? 0;
-      const failingRuns = proof.afterCount ?? 0;
-      const normalRuns = total - n;
-      lines.push(`Proof: the repaired code failed ${failingRuns} of ${total} runs (${n} under ${proofResult.condition ?? 'unknown'} condition, ${normalRuns} under normal condition).`);
-      if (failingRuns === 0) {
-        const chance = Math.min(100, Math.max(0.001, Math.pow(1 - p, n) * 100));
-        lines.push(`A fix that does nothing would pass this with a chance of about ${chance < 0.1 ? 'less than 0.1%' : `${chance.toFixed(1)}%`}.`);
+    } else if (proofResult && reproduceResult?.runs) {
+      const p = (reproduceResult.failures ?? 0) / (reproduceResult.runs ?? 1);
+      const x = proofResult.failingRuns ?? 0;
+      const y = proofResult.normalRuns ?? 0;
+      const t = x + y;
+      lines.push(`Proof: the repaired code failed ${proof.afterCount} of ${t} runs (${x} under ${proofResult.condition ?? 'unknown'} condition, ${y} under normal condition).`);
+      if (proof.afterCount === 0) {
+        const chance = Math.min(100, Math.max(0.001, Math.pow(1 - p, t) * 100));
+        lines.push(`A fix that does nothing would pass this with a chance of ${chance < 0.1 ? 'less than 0.1%' : `about ${chance.toFixed(1)}%`}.`);
       }
     } else {
-      lines.push(`Proof: the repaired code failed ${proof.afterCount} of ${proof.afterTotal || run?.proveRuns || 0} runs under the same conditions.`);
-      if ((proof.afterCount ?? 0) === 0) {
-        const p = (reproduceResult?.runs ?? 0) > 0 ? (reproduceResult!.failures ?? 0) / (reproduceResult!.runs ?? 1) : 0;
-        const n = proof.afterTotal || run?.proveRuns || 300;
-        const chance = Math.min(100, Math.max(0.001, Math.pow(1 - p, n) * 100));
-        lines.push(`A fix that does nothing would pass this with a chance of about ${chance < 0.1 ? 'less than 0.1%' : `${chance.toFixed(1)}%`}.`);
-      }
+      lines.push(`Before: failed ${proof.beforeCount} of ${proof.beforeTotal || 0}.`);
+      lines.push(`After: failed ${proof.afterCount} of ${proof.afterTotal || 0}.`);
     }
   } else {
-    lines.push(`Before: failed ${flake?.failed ?? 0} of ${flake?.total ?? 0}.`);
+    lines.push(`Before: failed ${beforeFailed} of ${beforeTotal}.`);
     lines.push('After: not proved.');
   }
   const conditionCounts = ledger.conditionCounts(id, name);
@@ -117,16 +102,17 @@ function reportTest(ledger: Ledger, id: string, name: string): string[] {
       } catch { lines.push('Pull request: not recorded'); }
     }
   }
-  if (proof) {
-    const marker = proof.verdict.indexOf('proof condition ');
-    lines.push(`Proof conditions: ${marker < 0 ? 'recorded' : proof.verdict.slice(marker)}.`);
-  }
   if (inspect?.flags.includes('model review skipped')) flags.push('model review skipped');
   lines.push(`Flags: ${[...new Set(flags)].join(', ') || 'none'}.`);
   const orig = ledger.monitoringBranchStats(id, 'original', name);
   const rep = ledger.monitoringBranchStats(id, name, name);
-  if (orig.total > 0 || rep.total > 0) {
-    lines.push(`While monitoring: original failed ${orig.failed} of ${orig.total}, repaired ${rep.failed} of ${rep.total}.`);
+  const status = (stats: { failed: number, total: number, infrastructure: number }) => {
+    if (stats.total === 0 && stats.infrastructure === 0) return 'no completed runs';
+    const msg = `failed ${stats.failed} of ${stats.total}`;
+    return stats.infrastructure > 0 ? `${msg} (${stats.infrastructure} runs lost to infrastructure)` : msg;
+  };
+  if (orig.total > 0 || orig.infrastructure > 0 || rep.total > 0 || rep.infrastructure > 0) {
+    lines.push(`While monitoring: original ${status(orig)}, repaired ${status(rep)}.`);
   }
   let plainOutcome: string = outcome;
   const failedWhileMonitoring = rep.failed > 0;
@@ -149,12 +135,8 @@ function reportTest(ledger: Ledger, id: string, name: string): string[] {
 }
 
 function gateStatusOf(phase: PhaseRecord): string {
-  try {
-    const result = JSON.parse(phase.verdict) as { status?: string };
-    return result.status ?? 'unknown';
-  } catch {
-    return 'unknown';
-  }
+  const result = parseVerdict<{ status?: string }>(phase.verdict);
+  return result?.status ?? 'unknown';
 }
 
 export type ReportOpening = (facts: string[]) => Promise<string | undefined>;

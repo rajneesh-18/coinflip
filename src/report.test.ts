@@ -64,12 +64,12 @@ test('report handles reproduce and proof outcomes', async () => {
     ledger.setPhase('rep-test', {
       testName: 'f.test.js', phase: 'prove', state: 'completed',
       attempts: 1, beforeCount: 0, afterCount: 0,
-      verdict: JSON.stringify({ total: 2, condition: 'c', n: 2 }),
+      verdict: JSON.stringify({ failingRuns: 0, normalRuns: 2, condition: 'c' }),
       flags: [], model: 'none', durationMs: 1,
     });
     const report = await readFile(await writeReport(ledger, 'rep-test'), 'utf8');
     assert.match(report, /Control: the original failed 1 of 2 runs under c with all test files\./);
-    assert.match(report, /Proof: the repaired code failed 0 of 2 runs \(2 under c condition, 0 under normal condition\)\./);
+    assert.match(report, /Proof: the repaired code failed 0 of 2 runs \(0 under c condition, 2 under normal condition\)\./);
     assert.match(report, /A fix that does nothing would pass this with a chance of about 25\.0%/);
   } finally {
     ledger.close();
@@ -141,6 +141,30 @@ test('report cuts cause to first sentence across line breaks and includes eviden
     assert.doesNotMatch(report, /Second sentence/);
     assert.match(report, /Evidence: some evidence/);
     assert.match(report, /Zero failures in 300 runs means a failure rate probably below 0\.01 \(95% confidence\), not zero\./);
+  } finally {
+    ledger.close();
+    process.chdir(original);
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('report uses monitoring stats as before-count when flake is not in savedFlakes', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'coinflip-report-monitoring-'));
+  const original = process.cwd();
+  const ledger = new Ledger(join(directory, 'ledger.sqlite'));
+  try {
+    process.chdir(directory);
+    ledger.createRun('m-test', '.', 'commit', false, 1, 2, { kind: 'hunt' });
+    // Simulate monitoring flake
+    ledger.recordMonitoringBatch('m-test', 0, [
+      { branch: 'original', rows: [[{ name: 'm.test.js', outcome: 'failed' }, { name: 'm.test.js', outcome: 'failed' }, { name: 'm.test.js', outcome: 'passed' }]] }
+    ]);
+    
+    // No saved flakes (or rather, a flake with 0/0 initial counts so monitoring is used)
+    ledger.setFlakes('m-test', [{ name: 'm.test.js', failed: 0, total: 0 }]);
+    
+    const report = await readFile(await writeReport(ledger, 'm-test'), 'utf8');
+    assert.match(report, /Before: failed 2 of 3\./);
   } finally {
     ledger.close();
     process.chdir(original);

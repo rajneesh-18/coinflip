@@ -602,13 +602,20 @@ export class Ledger {
     return row.count;
   }
 
-  monitoringBranchStats(id: string, branch: string, testName: string): { failed: number; total: number } {
+  monitoringBranchStats(id: string, branch: string, testName: string): { failed: number; infrastructure: number; total: number } {
     const row = this.db.prepare(`
-      SELECT SUM(outcome='failed' OR outcome='infrastructure') AS failed, COUNT(*) AS total
+      SELECT 
+        SUM(outcome='failed' AND name=?) AS failed, 
+        SUM(outcome='infrastructure' AND name='__infrastructure__') AS infrastructure,
+        SUM(outcome IN ('passed', 'failed') AND name=?) AS total
       FROM monitoring_results
-      WHERE run_id=? AND branch=? AND (name=? OR name='__infrastructure__') AND outcome IN ('passed','failed','infrastructure')
-    `).get(id, branch, testName) as { failed: number; total: number } | undefined;
-    return { failed: row?.failed ?? 0, total: row?.total ?? 0 };
+      WHERE run_id=? AND branch=? AND (name=? OR name='__infrastructure__')
+    `).get(testName, testName, id, branch, testName) as { failed: number; infrastructure: number; total: number } | undefined;
+    return { 
+      failed: row?.failed ?? 0, 
+      infrastructure: row?.infrastructure ?? 0,
+      total: row?.total ?? 0 
+    };
   }
 
   recordActivity(id: string, at = Date.now()): void {

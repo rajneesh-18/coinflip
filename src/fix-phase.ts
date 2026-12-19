@@ -73,7 +73,9 @@ export async function fixPhase(
     const command = `node --test${nodeArgs} --test-name-pattern=${shellQuote(pattern)} ${file}`;
     const nameHash = createHash('sha256').update(flake.name).digest('hex').slice(0, 10);
     const reproducePhaseRecord = context.ledger.phase(context.id, flake.name, 'reproduce', 1);
-    if (!reproducePhaseRecord) throw new Error(`No reproduce record for ${flake.name}`);
+    if (!reproducePhaseRecord || reproducePhaseRecord.state !== 'completed') {
+      throw new Error(`No completed reproduce record for ${flake.name}`);
+    }
     const reproduceResult = JSON.parse(reproducePhaseRecord.verdict) as { scope?: string; condition?: string; failures?: number; runs?: number };
     const briefPath = resolve('.coinflip', 'work', context.id,
       `${attempt}-${slug(flake.name)}-${nameHash}.md`);
