@@ -102,3 +102,45 @@ test('legacy phase rows migrate to attempt keys and hunt outcomes', () => {
   }
 });
 
+test('conditionCounts and monitoringFlakes exclude repaired branches', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'ledger-monitoring-'));
+  const ledger = new Ledger(join(directory, 'x.db'));
+  ledger.createRun('r', '.', 'commit', false, 1, 2);
+  ledger.setBatchCondition('r', 1000000, 'normal', 1);
+  ledger.recordMonitoringBatch('r', 0, [
+    { branch: 'original', rows: [[{ name: 'test-a', outcome: 'failed' }, { name: 'test-a', outcome: 'passed' }]] },
+    { branch: 'repaired-test', rows: [[{ name: 'test-a', outcome: 'passed' }, { name: 'test-a', outcome: 'passed' }]] },
+  ]);
+  const counts = ledger.conditionCounts('r', 'test-a');
+  assert.equal(counts.length, 1);
+  assert.equal(counts[0]?.failed, 1);
+  assert.equal(counts[0]?.total, 2);
+
+  const monitoringFlakes = ledger.monitoringFlakes('r');
+  assert.equal(monitoringFlakes.length, 1);
+  assert.equal(monitoringFlakes[0]?.name, 'test-a');
+  assert.equal(monitoringFlakes[0]?.failed, 1);
+
+  ledger.close();
+  rmSync(directory, { recursive: true, force: true });
+});
+
+test('monitoringBranchStats separates failures and infrastructure issues', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'ledger-infra-stats-'));
+  const ledger = new Ledger(join(directory, 'x.db'));
+  ledger.createRun('r', '.', 'commit', false, 1, 2);
+  ledger.recordMonitoringBatch('r', 0, [
+    { branch: 'b1', rows: [[
+      { name: 'test-a', outcome: 'failed' },
+      { name: '__infrastructure__', outcome: 'infrastructure' },
+      { name: 'test-a', outcome: 'passed' }
+    ]] }
+  ]);
+  const stats = ledger.monitoringBranchStats('r', 'b1', 'test-a');
+  assert.equal(stats.failed, 1, 'Should only count actual failures');
+  assert.equal(stats.infrastructure, 1, 'Should count infrastructure issues separately');
+  assert.equal(stats.total, 2, 'Should count only real passes and failures');
+  ledger.close();
+  rmSync(directory, { recursive: true, force: true });
+});
+

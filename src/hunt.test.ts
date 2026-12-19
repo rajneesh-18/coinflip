@@ -3,12 +3,14 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { Ledger } from './ledger.js';
 import { requireProgram } from './program-path.js';
 
 const git = requireProgram('git');
 import { runHunt } from './hunt.js';
+import { fixPhase } from './fix-phase.js';
+import { writeReport } from './report.js';
 import type { Executor } from './executor.js';
 import type { PublisherDriver } from './phase-common.js';
 
@@ -48,15 +50,38 @@ async function cleanup(value: Fixture): Promise<void> {
   await rm(value.directory, { recursive: true, force: true });
 }
 
+async function withFixture(body: (value: Fixture) => Promise<void>) {
+  const value = await fixture();
+  const oldKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = 'fake';
+  try {
+    await body(value);
+  } finally {
+    if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = oldKey;
+    await cleanup(value);
+  }
+}
+
+function isOriginalCode(target: string): boolean {
+  return execFileSync(git, ['-C', target, 'rev-list', '--count', 'HEAD'], { encoding: 'utf8' }).trim() === '1';
+}
+
 function executor(names: string[], proof: (call: number) => 'passed' | 'failed' = () => 'passed') {
   let calls = 0;
   return {
-    execute: async (_target: string, _id: string, _batch: number, iteration: number,
+    execute: async (target: string, _id: string, _batch: number, iteration: number,
       testFile?: string) => {
       if (!testFile) {
         return names.map((name) => ({
           name, outcome: iteration === 0 ? 'passed' as const : 'failed' as const,
           reason: 'intermittent',
+        }));
+      }
+      if (isOriginalCode(target)) {
+        return names.map((name) => ({
+          name: `${testFile}${name.slice(name.indexOf(' :: '))}`,
+          outcome: 'failed' as const, reason: 'still flaky',
         }));
       }
       calls += 1;
@@ -71,7 +96,7 @@ function executor(names: string[], proof: (call: number) => 'passed' | 'failed' 
 
 function options(value: Fixture, testExecutor: Executor, overrides: {
   fixer?: (input: { worktree: string; briefPath: string; testName: string; attempt: number }) =>
-    Promise<{ status: 'finished' | 'failed' | 'connection_lost' | 'timed_out' | 'usage_limit';
+    Promise<{ status: 'finished' | 'failed' | 'connection_lost' | 'timed_out' | 'usage_limit' | 'permission_denied';
       output: string; changed: boolean; sessionId: string }>;
   modelReview?: (diff: string, source?: string) => Promise<{
     verdict: 'accept' | 'reject'; reason: string; model: string;
@@ -220,7 +245,7 @@ test('hunt fixes a flake on its first attempt and commits only the fix', async (
       JSON.stringify({ phases: value.ledger.phases(value.id),
         proofs: value.ledger.proofResults(value.id, 'bug.test.js :: flaky', 1) }));
     assert.deepEqual(value.ledger.phases(value.id).map((phase) => phase.phase), [
-      'diagnose', 'fix', 'inspect', 'prove',
+      'diagnose', 'fix', 'inspect', 'prove', 'reproduce',
     ]);
     const targetHead = execFileSync(git, ['-C', value.directory, 'rev-parse', 'HEAD'],
       { encoding: 'utf8' }).trim();
@@ -244,9 +269,7 @@ test('hunt fixes a flake on its first attempt and commits only the fix', async (
 });
 
 test('a worker that exits early with a useful diff continues to inspection', async () => {
-  const value = await fixture();
-  const oldKey = process.env.GEMINI_API_KEY;
-  try {
+  await withFixture(async (value) => {
     await run(value, executor(['bug.test.js :: flaky']), {
       fixer: async ({ worktree }) => {
         await writeFile(join(worktree, 'package', 'bug.js'), 'export const value = 1;\\n');
@@ -257,11 +280,7 @@ test('a worker that exits early with a useful diff continues to inspection', asy
     const phase = value.ledger.phase(value.id, 'bug.test.js :: flaky', 'fix', 1);
     assert.equal(phase?.state, 'completed');
     assert.equal(phase?.verdict, 'finished early, continuing to inspection');
-  } finally {
-    if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
-    else process.env.GEMINI_API_KEY = oldKey;
-    await cleanup(value);
-  }
+  });
 });
 
 test('rejected fix is retried with saved feedback, then proven', async () => {
@@ -520,17 +539,11 @@ test('inspection recovers a commit made before its ledger checkpoint', async () 
 });
 
 test('three failed proofs end in needs_you', async () => {
-  const value = await fixture();
-  const oldKey = process.env.GEMINI_API_KEY;
-  try {
+  await withFixture(async (value) => {
     await run(value, executor(['bug.test.js :: flaky'], () => 'failed'));
     assert.equal(value.ledger.outcome(value.id, 'bug.test.js :: flaky'), 'needs_you');
     assert.equal(value.ledger.phases(value.id).filter((phase) => phase.phase === 'fix').length, 3);
-  } finally {
-    if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
-    else process.env.GEMINI_API_KEY = oldKey;
-    await cleanup(value);
-  }
+  });
 });
 
 test('usage limit interrupts and resumes the same attempt', async () => {
@@ -773,12 +786,17 @@ test('monitoring discovers and repairs a new flake when a slot remains', async (
   let clock = Date.now();
   const flakyName = 'bug.test.js :: monitoring-only';
   const monitoringExecutor: Executor = {
-    execute: async (_target, _id, _batch, iteration, testFile) => {
-      if (testFile) return [{ name: `${testFile} :: monitoring-only`, outcome: 'passed' }];
-      return [
-        { name: 'bug.test.js :: flaky', outcome: iteration === 0 ? 'passed' : 'failed' },
-        { name: flakyName, outcome: iteration === 0 ? 'passed' : 'failed' },
-      ];
+    execute: async (target, _id, _batch, iteration, testFile) => {
+      if (!testFile) {
+        return [
+          { name: 'bug.test.js :: flaky', outcome: iteration === 0 ? 'passed' : 'failed' },
+          { name: flakyName, outcome: iteration === 0 ? 'passed' : 'failed' },
+        ];
+      }
+      if (isOriginalCode(target)) {
+        return [{ name: `${testFile} :: monitoring-only`, outcome: 'failed', reason: 'still flaky' }];
+      }
+      return [{ name: `${testFile} :: monitoring-only`, outcome: 'passed' }];
     },
   };
   try {
@@ -830,6 +848,263 @@ test('flake list is capped and preserves distinct nearly equal identities', asyn
     assert.deepEqual(value.ledger.savedFlakes(value.id).map((flake) => flake.name), [
       'bug.test.js :: overflow', 'bug.test.js :: similar', 'bug.test.js :: similar 2',
     ]);
+  } finally {
+    if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = oldKey;
+    await cleanup(value);
+  }
+});
+
+test('monitoring resume continues from next batch without duplication or loss', async () => {
+  const value = await fixture();
+  const oldKey = process.env.GEMINI_API_KEY;
+  let clock = Date.now();
+  let batchesRun = 0;
+  const monitoringExecutor: Executor = {
+    execute: async (target, _id, batch, iteration, testFile) => {
+      if (!testFile) {
+        batchesRun = Math.max(batchesRun, batch + 1);
+      }
+      if (testFile && isOriginalCode(target)) {
+        return [{ name: `${testFile} :: flaky`, outcome: 'failed', reason: 'still flaky' }];
+      }
+      return [{ name: 'bug.test.js :: flaky', outcome: iteration === 0 ? 'passed' : 'failed' }];
+    },
+  };
+  try {
+    let batchCount = 0;
+    const settings = options(value, monitoringExecutor, {
+      minHours: 1,
+      now: () => clock,
+      wait: async (milliseconds) => {
+        clock += milliseconds;
+        batchCount += 1;
+        if (batchCount >= 2) {
+          clock += 1000000000;
+        }
+      },
+    });
+    await runHunt(settings);
+    const count1 = value.ledger.monitoringCount(value.id);
+    assert.equal(batchesRun, 2);
+
+    const ledger2 = new Ledger(join(value.directory, '.coinflip', 'ledger.sqlite'));
+    clock = Date.now();
+    let resumeBatchCount = 0;
+    const settingsResume = {
+      ...options(value, monitoringExecutor, {
+        minHours: 1,
+        now: () => clock,
+        wait: async (milliseconds) => {
+          clock += milliseconds;
+          resumeBatchCount += 1;
+          if (resumeBatchCount >= 2) {
+            clock += 1000000000;
+          }
+        },
+      }),
+      ledger: ledger2,
+      resume: true,
+    };
+    await runHunt(settingsResume);
+    assert.equal(value.ledger.monitoringCount(value.id), count1 * 2);
+    ledger2.close();
+  } finally {
+    if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = oldKey;
+    await cleanup(value);
+  }
+});
+
+test('a diagnosis with 5000 characters and quotes and line breaks goes through the whole hunt', async () => {
+  const value = await fixture();
+  const oldKey = process.env.GEMINI_API_KEY;
+  try {
+    const longCause = 'cause "with quotes"\nand line breaks ' + 'x'.repeat(4900);
+    const longFix = 'fix "quotes"\n' + 'y'.repeat(4900);
+    const longEvidence = ['evidence "1"\n' + 'z'.repeat(600)];
+    await run(value, executor(['bug.test.js :: flaky']), {
+      diagnoseCall: async () => JSON.stringify({
+        cause: longCause, evidence: longEvidence, suggestedFix: longFix,
+        category: 'race', file: 'bug.test.js',
+      }),
+    });
+    assert.equal(value.ledger.outcome(value.id, 'bug.test.js :: flaky'), 'fixed_not_published');
+  } finally {
+    if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = oldKey;
+    await cleanup(value);
+  }
+});
+
+test('a ledger with a cut diagnosis can be resumed and finishes', async () => {
+  const value = await fixture();
+  const oldKey = process.env.GEMINI_API_KEY;
+  try {
+    value.ledger.setPhase(value.id, {
+      testName: 'bug.test.js :: flaky', phase: 'diagnose', state: 'completed', attempts: 1,
+      beforeCount: 1, afterCount: 1, verdict: '{"diagnosis":{"cause":"cut json ' + 'a'.repeat(2000),
+      flags: [], model: 'none', durationMs: 0,
+    });
+    value.ledger.setPhase(value.id, {
+      testName: 'bug.test.js :: flaky', phase: 'reproduce', state: 'completed', attempts: 1,
+      beforeCount: 1, afterCount: 1, verdict: JSON.stringify({ succeeded: true, scope: 'file', condition: 'normal', failures: 1, runs: 1 }),
+      flags: [], model: 'none', durationMs: 0,
+    });
+    await run(value, executor(['bug.test.js :: flaky']), {
+      diagnoseCall: async () => JSON.stringify({ cause: 'should not be called', evidence: [], suggestedFix: 'fix', category: 'race', file: 'bug.test.js' }),
+    });
+    assert.equal(value.ledger.outcome(value.id, 'bug.test.js :: flaky'), 'fixed_not_published');
+  } finally {
+    if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = oldKey;
+    await cleanup(value);
+  }
+});
+
+test('fix phase retries on permission_denied up to 3 times and includes required instructions', async () => {
+  const value = await fixture();
+  const oldKey = process.env.GEMINI_API_KEY;
+  try {
+    const headCommit = execFileSync(git, ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    value.ledger.createRun(value.id, value.target, headCommit, false, 1, 2);
+    value.ledger.setPhase(value.id, {
+      testName: 'bug.test.js :: flaky', phase: 'diagnose', state: 'completed', attempts: 1,
+      beforeCount: 1, afterCount: 1, verdict: JSON.stringify({ diagnosis: { cause: 'cause', evidence: ['ev'], suggestedFix: 'fix', file: 'bug.test.js' } }),
+      flags: [], model: 'none', durationMs: 0,
+    });
+    value.ledger.setPhase(value.id, {
+      testName: 'bug.test.js :: flaky', phase: 'reproduce', state: 'completed', attempts: 1,
+      beforeCount: 1, afterCount: 1, verdict: JSON.stringify({ succeeded: true, scope: 'file', condition: 'normal', failures: 1, runs: 1 }),
+      flags: [], model: 'none', durationMs: 0,
+    });
+    let attempts = 0;
+    const briefs: string[] = [];
+    const context = {
+      id: value.id,
+      target: value.target,
+      batchSize: 2,
+      proveRuns: 300,
+      ledger: value.ledger,
+      executor: executor(['bug.test.js :: flaky']),
+      fixer: async ({ briefPath }: { briefPath: string }) => {
+        attempts += 1;
+        briefs.push(await readFile(briefPath, 'utf8'));
+        return { status: 'permission_denied' as const, output: '', changed: false, sessionId: 'perm' };
+      },
+    };
+    await fixPhase(context, { name: 'bug.test.js :: flaky', failed: 1, total: 1 }, 1);
+    assert.equal(attempts, 3);
+    assert.match(briefs[0] ?? '', /Everything needed is installed\. Do not run npm install/);
+    assert.match(briefs[1] ?? '', /Your last session was ended because it ran a command that is not allowed/);
+    assert.match(briefs[2] ?? '', /Your last session was ended because it ran a command that is not allowed/);
+    const phase = value.ledger.phase(value.id, 'bug.test.js :: flaky', 'fix', 1);
+    assert.equal(phase?.state, 'failed');
+    assert.equal(phase?.verdict, 'permission_denied');
+  } finally {
+    if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = oldKey;
+    await cleanup(value);
+  }
+});
+
+test('all models report usage_limit for the whole run: ends after minHours, flake is pending and report has not finished line', async () => {
+  const value = await fixture();
+  const oldKey = process.env.GEMINI_API_KEY;
+  let clock = Date.now();
+  try {
+    const settings = options(value, executor(['bug.test.js :: flaky']), {
+      minHours: 1,
+      now: () => clock,
+      wait: async (milliseconds) => {
+        clock += milliseconds;
+        clock += 3600 * 1000 * 2;
+      },
+      fixer: async () => {
+        return { status: 'usage_limit', output: 'limit', changed: false, sessionId: 'fake' };
+      },
+    });
+    await runHunt(settings);
+    assert.equal(value.ledger.outcome(value.id, 'bug.test.js :: flaky'), 'pending');
+    assert.ok(value.ledger.monitoringCount(value.id) > 0);
+    const reportPath = await writeReport(value.ledger, value.id);
+    const report = await readFile(reportPath, 'utf8');
+    assert.match(report, /Outcome: not finished, the free model limit was reached\./);
+    assert.match(report, /1 not finished/);
+  } finally {
+    if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = oldKey;
+    await cleanup(value);
+  }
+});
+
+test('usage_limit at first, then after 30 minutes the fixer works: flake ends as fixed_not_published and diagnosis ran only once', async () => {
+  const value = await fixture();
+  const oldKey = process.env.GEMINI_API_KEY;
+  let clock = Date.now();
+  let diagnoseCalls = 0;
+  let first = true;
+  try {
+    const settings = options(value, executor(['bug.test.js :: flaky']), {
+      minHours: 2,
+      now: () => clock,
+      wait: async (milliseconds) => {
+        clock += milliseconds;
+        clock += 30 * 60 * 1000;
+      },
+      diagnoseCall: async () => {
+        diagnoseCalls += 1;
+        return JSON.stringify({ cause: 'cause', evidence: ['ev'], suggestedFix: 'fix', file: 'bug.test.js' });
+      },
+      fixer: async ({ worktree }) => {
+        if (first) {
+          first = false;
+          return { status: 'usage_limit', output: 'limit', changed: false, sessionId: 'fake' };
+        }
+        await writeFile(join(worktree, 'package', 'bug.js'), 'export const value = 1;\n');
+        return { status: 'finished', output: '', changed: true, sessionId: 'fake' };
+      },
+    });
+    await runHunt(settings);
+    assert.equal(value.ledger.outcome(value.id, 'bug.test.js :: flaky'), 'fixed_not_published');
+    assert.equal(value.ledger.phases(value.id).filter((p) => p.phase === 'diagnose').length, 1);
+  } finally {
+    if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = oldKey;
+    await cleanup(value);
+  }
+});
+
+test('repaired branch runs in correct target folder during monitoring', async () => {
+  const value = await fixture();
+  const oldKey = process.env.GEMINI_API_KEY;
+  const name = 'bug.test.js :: flaky';
+  const repairedFolders: string[] = [];
+  const original = executor([name]);
+  let clock = Date.now();
+  const recordingExecutor: Executor = {
+    execute: async (target, id, batch, iteration, testFile) => {
+      if (testFile || isOriginalCode(target)) {
+        return original.execute(target, id, batch, iteration, testFile);
+      }
+      repairedFolders.push(target);
+      return [{ name, outcome: 'passed' }];
+    },
+  };
+  try {
+    await runHunt(options(value, recordingExecutor, {
+      minHours: 1,
+      now: () => clock,
+      wait: async () => { clock += 2 * 60 * 60 * 1000; },
+    }));
+    assert.ok(repairedFolders.length > 0);
+    for (const folder of repairedFolders) {
+      assert.ok(folder.includes(join('.coinflip', 'worktrees')));
+      assert.equal(basename(folder), 'package');
+    }
+    const stats = value.ledger.monitoringBranchStats(value.id, name, name);
+    assert.ok(stats.total > 0);
+    assert.equal(stats.failed, 0);
   } finally {
     if (oldKey === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = oldKey;

@@ -1,3 +1,4 @@
+export { reproducePhase } from './reproduce-phase.js';
 export { diagnosePhase } from './diagnose-phase.js';
 export { fixPhase } from './fix-phase.js';
 export { inspectPhase } from './inspect-phase.js';

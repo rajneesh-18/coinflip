@@ -68,7 +68,14 @@ export async function save(
   context: HuntPhaseContext, phase: PhaseRecord, started: number,
 ): Promise<void> {
   phase.durationMs = Date.now() - started;
-  phase.verdict = phase.verdict.slice(0, 2000);
+  let isJson = false;
+  try {
+    JSON.parse(phase.verdict);
+    isJson = true;
+  } catch {}
+  if (!isJson) {
+    phase.verdict = phase.verdict.slice(0, 2000);
+  }
   context.ledger.setPhase(context.id, phase);
   await log(context.id, `${phase.testName} ${phase.phase} ${phase.state} ` +
     `attempt=${phase.attempts} verdict=${phase.verdict.replace(/[\r\n]+/g, ' ').slice(0, 120)} ` +

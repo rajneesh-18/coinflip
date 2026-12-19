@@ -1,12 +1,15 @@
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { Ledger } from './ledger.js';
 import { runHunt } from './hunt.js';
+import { requireProgram } from './program-path.js';
 import type { Executor } from './executor.js';
 import type { PublisherDriver } from './phase-common.js';
 import { processStartTime, writeWorkerRecord } from './worker-process.js';
+
+const gitPath = requireProgram('git');
 
 const [id, crashAt, recordPath] = process.argv.slice(2);
 if (!id || !crashAt || !recordPath) throw new Error('missing crash harness arguments');
@@ -19,26 +22,36 @@ function waitForever(): Promise<void> {
   return new Promise(() => setInterval(() => undefined, 1000));
 }
 
-const executor: Executor = {
-  execute: async (_target, _runId, batch, iteration, testFile) => {
-    if (!testFile) {
-      event(`detect-${batch}-${iteration}`);
-      return [{ name: 'bug.test.js :: flaky',
-        outcome: iteration === 0 ? 'passed' : 'failed', reason: 'intermittent' }];
-    }
-    event(`proof-${batch}-${iteration}`);
-    if (crashAt === 'prove' && batch === 1 && !existsSync('resume.flag')) {
-      event('proof-waiting');
-      await waitForever();
-    }
-    return [{ name: `${testFile} :: flaky`, outcome: 'passed' }];
-  },
-};
-
 async function main(): Promise<void> {
   process.env.GEMINI_API_KEY = 'test-only-key';
   const target = resolve('package');
   const resuming = existsSync('resume.flag');
+  let offset = 0;
+  
+  const executor: Executor = {
+    execute: async (executorTarget, _runId, batch, iteration, testFile) => {
+      if (!testFile) {
+        event(`detect-${batch}-${iteration}`);
+        return [{ name: 'bug.test.js :: flaky',
+          outcome: iteration === 0 ? 'passed' : 'failed', reason: 'intermittent' }];
+      }
+      if (Number.parseInt(spawnSync(gitPath, ['-C', executorTarget, 'rev-list', '--count', 'HEAD'], { encoding: 'utf8' }).stdout.trim(), 10) === 1) {
+        event(`control-${batch}-${iteration}`);
+        if (crashAt === 'reproduce' && batch === 1 && iteration === 0 && !resuming) {
+          event('control-waiting');
+          await waitForever();
+        }
+        return [{ name: `${testFile} :: flaky`, outcome: 'failed', reason: 'original code' }];
+      }
+      event(`proof-${batch}-${iteration}`);
+      if (crashAt === 'prove' && batch === 500000 && !existsSync('resume.flag')) {
+        event('proof-waiting');
+        await waitForever();
+      }
+      return [{ name: `${testFile} :: flaky`, outcome: 'passed' }];
+    },
+  };
+
   const ledger = new Ledger(resolve('.coinflip', 'ledger.sqlite'));
   const publishing = crashAt === 'publish' || crashAt === 'gate';
   const publisher: PublisherDriver = {
@@ -61,7 +74,13 @@ async function main(): Promise<void> {
   };
   const options = {
     id, target, batches: 1, batchSize: 2, maxFlakes: 1, proveRuns: 3, ledger, executor,
-    resume: resuming, ...(publishing ? { publish: 'owner/repo', sonarProject: 'owner_project',
+    resume: resuming,
+    ...(crashAt === 'monitoring' ? {
+        minHours: 1,
+        now: () => Date.now() + offset,
+        wait: async () => { offset += 20 * 60 * 1000; }
+    } : {}),
+    ...(publishing ? { publish: 'owner/repo', sonarProject: 'owner_project',
       publisher, sonar: { fetcher: async (input: string | URL | Request) => {
         const url = String(input);
         if (url.includes('project_pull_requests/list')) {
