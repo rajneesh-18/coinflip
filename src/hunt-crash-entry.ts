@@ -4,9 +4,12 @@ import { spawn, spawnSync } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { Ledger } from './ledger.js';
 import { runHunt } from './hunt.js';
+import { requireProgram } from './program-path.js';
 import type { Executor } from './executor.js';
 import type { PublisherDriver } from './phase-common.js';
 import { processStartTime, writeWorkerRecord } from './worker-process.js';
+
+const gitPath = requireProgram('git');
 
 const [id, crashAt, recordPath] = process.argv.slice(2);
 if (!id || !crashAt || !recordPath) throw new Error('missing crash harness arguments');
@@ -32,7 +35,7 @@ async function main(): Promise<void> {
         return [{ name: 'bug.test.js :: flaky',
           outcome: iteration === 0 ? 'passed' : 'failed', reason: 'intermittent' }];
       }
-      if (parseInt(spawnSync('git', ['-C', executorTarget, 'rev-list', '--count', 'HEAD'], { encoding: 'utf8' }).stdout.trim()) === 1) {
+      if (Number.parseInt(spawnSync(gitPath, ['-C', executorTarget, 'rev-list', '--count', 'HEAD'], { encoding: 'utf8' }).stdout.trim(), 10) === 1) {
         event(`control-${batch}-${iteration}`);
         if (crashAt === 'reproduce' && batch === 1 && iteration === 0 && !resuming) {
           event('control-waiting');

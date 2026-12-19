@@ -1,7 +1,7 @@
+import { runTestBatch } from './test-batch.js';
 import type { Executor } from './executor.js';
 import type { Ledger, TestResult } from './ledger.js';
 import { log } from './log.js';
-import { retryBatch } from './retry.js';
 import { proofProfile, seedFor, type ConditionProfile } from './conditions.js';
 
 export interface ReproduceResult {
@@ -59,38 +59,25 @@ export async function reproduceTest(options: {
         break;
       }
 
-      const results = await retryBatch({
-        delay: (milliseconds) => new Promise((done) => setTimeout(done, milliseconds)),
+      const results = await runTestBatch({
+        size: size,
+        scope: scope,
+        testName: options.testName,
+        testFile: options.testFile,
+        target: options.target,
+        id: options.id,
+        batch: batchIndex,
+        profile: bestCondition,
+        seed: seedFor(`${options.id}:${options.testName}:${scope}:${bestCondition}`, batchIndex),
+        ledger: options.ledger,
+        executor: options.executor,
         onRetry: async (retry) => {
           await writeLog(options.id, `reproduce infrastructure retry ${retry} for batch ${batch} scope ${scope}`);
         },
-        execute: async () => {
+        onStart: async () => {
           options.ledger.recordActivity(options.id);
-          const items: TestResult[][] = [];
-          for (let iteration = 0; iteration < size; iteration += 1) {
-            try {
-              const targetFile = scope === 'file' ? options.testFile : undefined;
-              const all = await options.executor.execute(
-                options.target, options.id, batchIndex, iteration, targetFile, bestCondition,
-                seedFor(`${options.id}:${options.testName}:${scope}:${bestCondition}`, batchIndex),
-              );
-              const originalFile = options.testName.split(' :: ')[0] ?? options.testName;
-              const normalized = all.map((item) => item.name.startsWith(`${options.testFile} ::`)
-                ? { ...item, name: `${originalFile}${item.name.slice(options.testFile.length)}` }
-                : item);
-              items.push(normalized.filter((item) => scope === 'file' ? item.name.startsWith(`${originalFile} ::`) : true));
-            } catch (error) {
-              const reason = error instanceof Error ? error.message : String(error);
-              items.push([{ name: '__infrastructure__', outcome: 'infrastructure', reason }]);
-            }
-          }
-          return items;
         },
-        allInfrastructure: (items) => items.every((iteration) => iteration.length > 0 &&
-          iteration.every((item) => item.outcome === 'infrastructure')),
-      }).catch((error: unknown) => {
-        const message = error instanceof Error ? error.message : String(error);
-        throw new Error(`Reproduce infrastructure failed; run can be resumed: ${message}`);
+        errorPrefix: 'Reproduce infrastructure failed',
       });
 
       options.ledger.recordReproduceBatch(

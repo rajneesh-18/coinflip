@@ -107,7 +107,10 @@ along with monitoring run statistics.
 
 Only Node's built-in test runner is supported. No network access is permitted inside test containers
 (`--network none`). Proof is statistical rather than absolute. When a worker model reaches its limit
-(usage limit or quota exhaustion), Coinflip first goes on with the next `--worker-model` and is only interrupted when all are used up.
+(usage limit or quota exhaustion), Coinflip tries the next available `--worker-model`.
+Without `--min-hours`, the run is interrupted when all worker models are used up.
+With `--min-hours`, the run is not interrupted when all worker models are used up: testing goes on
+and the open repairs are tried again every 30 minutes.
 
 ## Development
 
