@@ -26,21 +26,18 @@ async function main(): Promise<void> {
   let offset = 0;
   
   const executor: Executor = {
-    execute: async (target, _runId, batch, iteration, testFile) => {
+    execute: async (executorTarget, _runId, batch, iteration, testFile) => {
       if (!testFile) {
         event(`detect-${batch}-${iteration}`);
         return [{ name: 'bug.test.js :: flaky',
           outcome: iteration === 0 ? 'passed' : 'failed', reason: 'intermittent' }];
       }
-      event(`control-${batch}-${iteration}`);
-      if (crashAt === 'reproduce' && batch === 1 && iteration === 0 && !resuming) {
-        event('control-waiting');
-        await waitForever();
-      }
-      if (crashAt === 'monitoring' && batch === 0 && iteration === 0 && !resuming) {
-        // ...
-      }
-      if (parseInt(spawnSync('git', ['-C', target, 'rev-list', '--count', 'HEAD'], { encoding: 'utf8' }).stdout.trim()) === 1) {
+      if (parseInt(spawnSync('git', ['-C', executorTarget, 'rev-list', '--count', 'HEAD'], { encoding: 'utf8' }).stdout.trim()) === 1) {
+        event(`control-${batch}-${iteration}`);
+        if (crashAt === 'reproduce' && batch === 1 && iteration === 0 && !resuming) {
+          event('control-waiting');
+          await waitForever();
+        }
         return [{ name: `${testFile} :: flaky`, outcome: 'failed', reason: 'original code' }];
       }
       event(`proof-${batch}-${iteration}`);

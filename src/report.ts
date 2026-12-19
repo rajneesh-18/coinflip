@@ -58,7 +58,7 @@ function reportTest(ledger: Ledger, id: string, name: string): string[] {
   }
   if (proof) {
     const proofResult = parseVerdict<{ reason?: string; condition?: string; failingRuns?: number; normalRuns?: number; }>(proof.verdict);
-    if (proofResult?.reason === 'too rare to prove') {
+    if (proofResult?.reason?.includes('too rare to prove')) {
       lines.push('Proof: not run, the failure is too rare to prove a fix.');
     } else if (proofResult && reproduceResult?.runs) {
       const p = (reproduceResult.failures ?? 0) / (reproduceResult.runs ?? 1);
@@ -66,8 +66,8 @@ function reportTest(ledger: Ledger, id: string, name: string): string[] {
       const y = proofResult.normalRuns ?? 0;
       const t = x + y;
       lines.push(`Proof: the repaired code failed ${proof.afterCount} of ${t} runs (${x} under ${proofResult.condition ?? 'unknown'} condition, ${y} under normal condition).`);
-      if (proof.afterCount === 0) {
-        const chance = Math.min(100, Math.max(0.001, Math.pow(1 - p, t) * 100));
+      if (proof.state === 'completed' && x > 0) {
+        const chance = Math.min(100, Math.max(0.001, Math.pow(1 - p, x) * 100));
         lines.push(`A fix that does nothing would pass this with a chance of ${chance < 0.1 ? 'less than 0.1%' : `about ${chance.toFixed(1)}%`}.`);
       }
     } else {
@@ -107,7 +107,7 @@ function reportTest(ledger: Ledger, id: string, name: string): string[] {
   const orig = ledger.monitoringBranchStats(id, 'original', name);
   const rep = ledger.monitoringBranchStats(id, name, name);
   const status = (stats: { failed: number, total: number, infrastructure: number }) => {
-    if (stats.total === 0 && stats.infrastructure === 0) return 'no completed runs';
+    if (stats.total === 0) return stats.infrastructure > 0 ? `no completed runs (${stats.infrastructure} runs lost to infrastructure)` : 'no completed runs';
     const msg = `failed ${stats.failed} of ${stats.total}`;
     return stats.infrastructure > 0 ? `${msg} (${stats.infrastructure} runs lost to infrastructure)` : msg;
   };

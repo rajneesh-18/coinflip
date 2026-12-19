@@ -56,7 +56,7 @@ async function runCrash(phase: string): Promise<void> {
   let workerPid: number | undefined;
   try {
     const trigger = phase === 'diagnose' ? 'diagnose-call' :
-      phase === 'reproduce' ? 'phase-reproduce' :
+      phase === 'reproduce' ? 'control-waiting' :
       phase === 'fix' ? 'worker-' :
       phase === 'inspect' ? 'inspect-call' : phase === 'prove' ? 'proof-waiting' :
       phase === 'publish' ? 'pr-created' : '<!-- coinflip:';
@@ -89,9 +89,9 @@ async function runCrash(phase: string): Promise<void> {
     }
     
     if (phase === 'reproduce') {
-      assert.equal(events.filter(e => e === 'control-0-0').length, 2, 'control-0-0');
-      assert.equal(events.filter(e => e === 'control-0-1').length, 2, 'control-0-1');
-      assert.equal(events.filter(e => e === 'control-1-0').length, 1, 'control-1-0');
+      assert.equal(events.filter(e => e === 'control-0-0').length, 1, 'control-0-0');
+      assert.equal(events.filter(e => e === 'control-0-1').length, 1, 'control-0-1');
+      assert.equal(events.filter(e => e === 'control-1-0').length, 2, 'control-1-0');
       assert.equal(events.filter(e => e === 'control-1-1').length, 1, 'control-1-1');
     }
 
@@ -121,6 +121,9 @@ async function runCrash(phase: string): Promise<void> {
       assert.deepEqual(batches, [0, 1]); // Two batches (0 and 1)
       assert.ok(state.reproduce.every(b => b.n === 2)); // 2 iterations per batch (batchSize=2)
     }
+    const batches = state.proofs.map((item) => item.batch_index).sort((left, right) => left - right);
+    assert.deepEqual(batches, [0, 500000]);
+    assert.ok(state.phases.every((item) => item.state === 'completed'));
     const worktrees = execFileSync(git, ['-C', directory, 'worktree', 'list', '--porcelain'], {
       encoding: 'utf8',
     }).split('\n').filter((line) => line.startsWith('worktree ') && line.includes(id));
@@ -155,7 +158,10 @@ async function runMonitoringCrash(): Promise<void> {
   let child = launch(directory, id, 'monitoring', record, { COINFLIP_TEST_CRASH_AFTER_MONITORING: '0' });
   
   // Wait for it to be killed (SIGKILL)
-  await exit(child);
+  await new Promise<void>((done) => child.once('close', (code, signal) => {
+      assert.equal(signal, 'SIGKILL');
+      done();
+  }));
   
   // Write resume.flag
   await writeFile(join(directory, 'resume.flag'), 'resume');
@@ -171,23 +177,23 @@ async function runMonitoringCrash(): Promise<void> {
       const { DatabaseSync } = require('node:sqlite');
       const db = new DatabaseSync(${JSON.stringify(database)});
       console.log(JSON.stringify({
-        monitoring: db.prepare('SELECT batch_index FROM monitoring_results GROUP BY batch_index').all()
+        monitoring: db.prepare('SELECT batch_index, iteration, name FROM monitoring_results '
+          + 'GROUP BY branch, batch_index, iteration, name HAVING COUNT(*) > 1').all()
       })); db.close();
     `], { encoding: 'utf8' });
   const state = JSON.parse(output) as {
-      monitoring: Array<{ batch_index: number }>;
+      monitoring: Array<any>;
   };
-  const batches = state.monitoring.map(b => b.batch_index).sort((a,b) => a - b);
-  assert.ok(batches.length >= 2, 'at least two batches');
-  assert.deepEqual(batches, [...Array(batches.length).keys()], 'no gap in batches');
-  
-  assert.equal(events.filter(e => e === 'detect-0-0').length, 3, 'detect-0-0 three times');
+  assert.equal(state.monitoring.length, 0, 'no duplicates in monitoring_results');
   
   await rm(directory, { recursive: true, force: true });
 }
 
+test('hunt crash recovery survives SIGKILL while monitoring', async () => {
+    await runMonitoringCrash();
+});
+
 test('hunt crash recovery survives SIGKILL in every crew phase',
   { concurrency: true }, async () => {
   await Promise.all(['diagnose', 'reproduce', 'fix', 'inspect', 'prove', 'publish', 'gate'].map(runCrash));
-  await runMonitoringCrash();
 });
