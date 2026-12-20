@@ -87,7 +87,7 @@ test('Detective falls back to evidence-only diagnosis when all models fail', asy
       calls += 1;
       throw new Error(`failed with key ${key}`);
     });
-    assert.equal(calls, 2);
+    assert.equal(calls, 3);
     assert.equal(result.model, 'none');
     assert.equal(result.modelUsed, false);
     assert.deepEqual(result.diagnosis.evidence, input.failureMessages);

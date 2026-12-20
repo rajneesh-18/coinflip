@@ -224,9 +224,12 @@ async function main(): Promise<void> {
         dependsOnConditions: ledger.conditionDependent(id),
         phases: ledger.phases(id),
         outcomes: Object.fromEntries(ledger.savedFlakes(id).map((flake) => [
-          flake.name, ledger.outcome(id, flake.name) === 'fixed_in_test_code'
-            ? 'fixed in test code, check that no bug is hidden'
-            : ledger.outcome(id, flake.name),
+          flake.name,
+          ledger.monitoringBranchStats(id, flake.name, flake.name).failed > 0
+            ? 'failed again while monitoring, needs human attention'
+            : ledger.outcome(id, flake.name) === 'fixed_in_test_code'
+              ? 'fixed in test code, check that no bug is hidden'
+              : ledger.outcome(id, flake.name),
         ])),
         infrastructureFailures: ledger.progress(id).infrastructure,
       };

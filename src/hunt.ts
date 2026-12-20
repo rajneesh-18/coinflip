@@ -1,4 +1,4 @@
-import { resolve } from 'node:path';
+import { resolve, join } from 'node:path';
 import { existsSync } from 'node:fs';
 import { defineWorkflow, toolStep } from '@future-agi/omega-core';
 import type { ToolDefinition } from '@future-agi/omega-core';
@@ -11,13 +11,15 @@ import { writeReport } from './report.js';
 import { stopRecordedWorker, workerRecordPath } from './worker-process.js';
 import {
   diagnosePhase, fixPhase, inspectPhase, markExhausted, publishPhase, gatePhase,
-  addGateFailureComment,
+  addGateFailureComment, reproducePhase,
   provePhase, type HuntFlake, type HuntPhaseContext,
 } from './phases.js';
-import { createWorktree, worktreeHead } from './worktrees.js';
+import { createWorktree, worktreeHead, targetRelativePath } from './worktrees.js';
 import type { DiagnoseCall } from './detective.js';
 import type { ModelReview } from './skeptic.js';
 import type { ConditionProfile } from './conditions.js';
+import { profileForBatch, seedFor } from './conditions.js';
+import { retryBatch } from './retry.js';
 
 export interface HuntOptions {
   id: string;
@@ -57,6 +59,20 @@ interface PhaseInput {
   attempt: number;
 }
 
+function isAcceptedRepair(outcome: string): boolean {
+  return [
+    'fixed', 'fixed_not_published', 'fixed_in_test_code',
+    'ready_for_review',
+  ].includes(outcome);
+}
+
+function isNoFurtherAttempt(outcome: string): boolean {
+  return [
+    'fixed', 'fixed_not_published', 'fixed_in_test_code',
+    'ready_for_review', 'needs_you',
+  ].includes(outcome);
+}
+
 function phaseTool(
   context: HuntPhaseContext,
   flakes: HuntFlake[],
@@ -76,6 +92,7 @@ function phaseTool(
         .includes(context.ledger.outcome(context.id, flake.name))) {
         return { done: true };
       }
+      if (phase === 'reproduce') await reproducePhase(context, flake, attempt);
       if (phase === 'diagnose') await diagnosePhase(context, flake, attempt);
       if (phase === 'fix') await fixPhase(context, flake, attempt);
       if (phase === 'inspect') await inspectPhase(context, flake, attempt);
@@ -95,6 +112,11 @@ function huntWorkflow(maxFlakes: number, tool: ToolDefinition) {
   const steps = [];
   for (let slot = 0; slot < maxFlakes; slot += 1) {
     for (let attempt = 1; attempt <= 3; attempt += 1) {
+      if (attempt === 1) {
+        steps.push(toolStep(`hunt-${slot}-reproduce-${attempt}`, tool, {
+          arguments: { slot, phase: 'reproduce', attempt },
+        }));
+      }
       steps.push(toolStep(`hunt-${slot}-diagnose-${attempt}`, tool, {
         arguments: { slot, phase: 'diagnose', attempt },
       }));
@@ -106,6 +128,24 @@ function huntWorkflow(maxFlakes: number, tool: ToolDefinition) {
     }
   }
   return defineWorkflow({ name: 'Coinflip hunt', steps });
+}
+
+function hasUsageLimit(ledger: Ledger, id: string, name: string): boolean {
+  const phases = [3, 2, 1].map((attempt) => ledger.phase(id, name, 'fix', attempt));
+  return phases.some((phase) => phase?.state === 'interrupted' && phase?.verdict === 'usage_limit');
+}
+
+async function repairUnlessLimited(id: string, context: HuntPhaseContext, flake: HuntFlake, ledger: Ledger): Promise<boolean> {
+  try {
+    await repairMonitoringFlake(context, flake);
+    return true;
+  } catch (error) {
+    if (hasUsageLimit(ledger, id, flake.name)) {
+      await log(id, 'model limit reached; repairs wait, monitoring goes on');
+      return false;
+    }
+    throw error;
+  }
 }
 
 async function runHuntWork(options: HuntOptions): Promise<void> {
@@ -179,12 +219,30 @@ async function runHuntWork(options: HuntOptions): Promise<void> {
   };
   const tool = phaseTool(context, flakes);
   const workflow = huntWorkflow(options.maxFlakes, tool);
-  const steps = options.maxFlakes * 18;
-  await runCheckpointedWorkflow({
-    id: options.id, checkpointPath: resolve('.coinflip', `${options.id}.hunt.checkpoint`),
-    steps, tools: [tool], workflow: workflow.workflow, resume: Boolean(options.resume),
-    restartOnResumeFailure: true,
-  });
+  const steps = options.maxFlakes * 19;
+  try {
+    await runCheckpointedWorkflow({
+      id: options.id, checkpointPath: resolve('.coinflip', `${options.id}.hunt.checkpoint`),
+      steps, tools: [tool], workflow: workflow.workflow, resume: Boolean(options.resume),
+      restartOnResumeFailure: true,
+    });
+  } catch (error) {
+    if (options.minHours) {
+      const flakes = options.ledger.savedFlakes(options.id);
+      const hasPendingUsageLimit = flakes.some((flake) => {
+        const outcome = options.ledger.outcome(options.id, flake.name);
+        if (outcome !== 'pending') return false;
+        return hasUsageLimit(options.ledger, options.id, flake.name);
+      });
+      if (hasPendingUsageLimit) {
+        await log(options.id, 'model limit reached; repairs wait, monitoring goes on');
+      } else {
+        throw error;
+      }
+    } else {
+      throw error;
+    }
+  }
   for (const flake of flakes) {
     const outcome = options.ledger.outcome(options.id, flake.name);
     if ([
@@ -214,41 +272,92 @@ async function monitorAfterRepair(
   const now = options.now ?? Date.now;
   const wait = options.wait ?? ((milliseconds: number) =>
     new Promise((done) => setTimeout(done, milliseconds)));
+  const delay = (milliseconds: number) => wait(milliseconds);
   const startedAt = options.ledger.reportStats(options.id).startedAt;
   const deadline = startedAt + options.minHours! * 60 * 60 * 1000;
+  const run = options.ledger.getRun(options.id);
+  const requested = run?.conditions ?? ['normal'];
   let batch = 0;
+  while (options.ledger.hasMonitoringBatch(options.id, batch)) {
+    batch += 1;
+  }
+  let nextRepairTime = now() + 30 * 60 * 1000;
   while (now() < deadline) {
+    if (now() >= nextRepairTime) {
+      options.ledger.clearExhaustedModels(options.id);
+      const pendingFlakes = options.ledger.savedFlakes(options.id).filter(
+        (flake) => options.ledger.outcome(options.id, flake.name) === 'pending'
+      );
+      for (const flake of pendingFlakes) {
+        if (!(await repairUnlessLimited(options.id, context, flake, options.ledger))) break;
+      }
+      nextRepairTime = now() + 30 * 60 * 1000;
+    }
     const branches = [{ label: 'original', target: options.target }];
     for (const flake of options.ledger.savedFlakes(options.id)) {
       const outcome = options.ledger.outcome(options.id, flake.name);
-      if (![
-        'fixed', 'fixed_not_published', 'fixed_in_test_code', 'ready_for_review',
-      ].includes(outcome)) continue;
+      if (!isAcceptedRepair(outcome)) continue;
       const inspection = [3, 2, 1].map((attempt) =>
         options.ledger.phase(options.id, flake.name, 'inspect', attempt))
         .find((phase) => phase?.commitId);
       if (!inspection?.commitId) continue;
       const tree = createWorktree({ target: options.target, runId: options.id,
         testName: flake.name, commitId: inspection.commitId, preserveExisting: true });
-      branches.push({ label: flake.name, target: tree.path });
+      branches.push({ label: flake.name, target: join(tree.path, targetRelativePath(options.target, tree.repository)) });
     }
-    for (const branch of branches) {
-      const memory = process.memoryUsage();
-      await log(options.id, `monitoring batch=${batch} branch=${branch.label} ` +
-        `memory_rss_bytes=${memory.rss} memory_heap_used_bytes=${memory.heapUsed}`);
-      const rows: import('./ledger.js').TestResult[][] = [];
-      for (let iteration = 0; iteration < options.batchSize; iteration += 1) {
-        try {
-          rows.push(await options.executor.execute(branch.target, options.id, batch,
-            iteration));
-        } catch (error) {
-          const reason = error instanceof Error ? error.message : String(error);
-          rows.push([{ name: '__infrastructure__', outcome: 'infrastructure', reason }]);
-        }
+
+    const savedCondition = options.ledger.setBatchCondition(
+      options.id, 1000000 + batch,
+      profileForBatch(requested, batch), seedFor(options.id, batch),
+    );
+
+    let batchSuccess = false;
+    let branchResults: { branch: string; rows: import('./ledger.js').TestResult[][] }[] = [];
+
+    try {
+      branchResults = await retryBatch({
+        delay,
+        onRetry: async (attempt) => {
+          await log(options.id, `monitoring batch ${batch} attempt ${attempt} failed entirely due to infrastructure`);
+        },
+        execute: async () => {
+          const results: { branch: string; rows: import('./ledger.js').TestResult[][] }[] = [];
+          for (const branch of branches) {
+            const memory = process.memoryUsage();
+            await log(options.id, `monitoring batch=${batch} branch=${branch.label} ` +
+              `condition=${savedCondition.profile} seed=${savedCondition.seed} ` +
+              `memory_rss_bytes=${memory.rss} memory_heap_used_bytes=${memory.heapUsed}`);
+            const rows: import('./ledger.js').TestResult[][] = [];
+            for (let iteration = 0; iteration < options.batchSize; iteration += 1) {
+              try {
+                rows.push(await options.executor.execute(branch.target, options.id, batch,
+                  iteration, undefined, savedCondition.profile, savedCondition.seed));
+              } catch (error) {
+                const reason = error instanceof Error ? error.message : String(error);
+                await log(options.id, `infrastructure monitoring batch=${batch} branch=${branch.label} iteration=${iteration}: ${reason}`);
+                rows.push([{ name: '__infrastructure__', outcome: 'infrastructure', reason }]);
+              }
+            }
+            results.push({ branch: branch.label, rows });
+          }
+          return results;
+        },
+        allInfrastructure: (results) => results.every((b) => b.rows.every((r) => r.length > 0 && r.every((item) => item.outcome === 'infrastructure'))),
+      });
+      batchSuccess = true;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      await log(options.id, `monitoring batch ${batch} failed due to infrastructure after 5 tries; batch not counted: ${message}`);
+    }
+
+    if (batchSuccess) {
+      options.ledger.recordMonitoringBatch(options.id, batch, branchResults);
+      if (process.env.COINFLIP_TEST_CRASH_AFTER_MONITORING === String(batch)) {
+        process.kill(process.pid, 'SIGKILL');
       }
-      options.ledger.recordMonitoringBatch(options.id, batch, branch.label, rows);
+      batch += 1;
     }
-    batch += 1;
+
     const existing = options.ledger.savedFlakes(options.id);
     const knownNames = new Set(existing.map((flake) => flake.name));
     const capacity = options.maxFlakes - existing.length;
@@ -256,7 +365,9 @@ async function monitorAfterRepair(
       .filter((flake) => !knownNames.has(flake.name)).slice(0, Math.max(0, capacity));
     if (discovered.length > 0) {
       options.ledger.setFlakes(options.id, [...existing, ...discovered]);
-      for (const flake of discovered) await repairMonitoringFlake(context, flake);
+      for (const flake of discovered) {
+        if (!(await repairUnlessLimited(options.id, context, flake, options.ledger))) break;
+      }
     }
     const remaining = deadline - now();
     if (remaining > 0) await wait(Math.min(60_000, remaining));
@@ -267,6 +378,10 @@ async function repairMonitoringFlake(
   context: HuntPhaseContext, flake: HuntFlake,
 ): Promise<void> {
   for (let attempt = 1; attempt <= 3; attempt += 1) {
+    if (attempt === 1) {
+      await reproducePhase(context, flake, attempt);
+      if (context.ledger.outcome(context.id, flake.name) === 'needs_you') return;
+    }
     await diagnosePhase(context, flake, attempt);
     await fixPhase(context, flake, attempt);
     await inspectPhase(context, flake, attempt);
@@ -276,8 +391,7 @@ async function repairMonitoringFlake(
       await gatePhase(context, flake, attempt, context.sonar);
     }
     const outcome = context.ledger.outcome(context.id, flake.name);
-    if (['fixed', 'fixed_not_published', 'ready_for_review', 'needs_you']
-      .includes(outcome)) return;
+    if (isNoFurtherAttempt(outcome)) return;
   }
   markExhausted(context, flake);
 }

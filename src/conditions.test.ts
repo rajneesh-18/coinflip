@@ -75,6 +75,11 @@ test('proof uses the highest failure-rate condition for two thirds of runs', asy
       { name: 'a.test.js :: target', outcome: 'passed' },
       { name: 'a.test.js :: target', outcome: 'failed' },
     ]]);
+    ledger.setPhase('proof-condition', {
+      testName: 'a.test.js :: target', phase: 'reproduce', state: 'completed', attempts: 1,
+      beforeCount: 1, afterCount: 1, verdict: JSON.stringify({ succeeded: true, scope: 'run', condition: 'slow-disk', failures: 2, runs: 2 }),
+      flags: [], model: 'none', durationMs: 0,
+    });
     ledger.setBatchCondition('proof-condition', 1, 'slow-disk', 11);
     ledger.recordBatch('proof-condition', 1, [[
       { name: 'a.test.js :: target', outcome: 'failed' },

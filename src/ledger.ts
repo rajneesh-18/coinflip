@@ -92,6 +92,17 @@ export class Ledger {
         outcome TEXT NOT NULL, reason TEXT,
         PRIMARY KEY(run_id, test_name, attempt, batch_index, iteration, name)
       );
+      CREATE TABLE IF NOT EXISTS reproduce_batches (
+        run_id TEXT NOT NULL, test_name TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 1,
+        batch_index INTEGER NOT NULL, scope TEXT NOT NULL,
+        PRIMARY KEY(run_id, test_name, attempt, batch_index)
+      );
+      CREATE TABLE IF NOT EXISTS reproduce_results (
+        run_id TEXT NOT NULL, test_name TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 1,
+        batch_index INTEGER NOT NULL, iteration INTEGER NOT NULL, name TEXT NOT NULL,
+        outcome TEXT NOT NULL, reason TEXT, scope TEXT NOT NULL,
+        PRIMARY KEY(run_id, test_name, attempt, batch_index, iteration, name)
+      );
       CREATE TABLE IF NOT EXISTS results (
         run_id TEXT NOT NULL, batch_index INTEGER NOT NULL, iteration INTEGER NOT NULL,
         name TEXT NOT NULL, outcome TEXT NOT NULL, reason TEXT,
@@ -267,19 +278,36 @@ export class Ledger {
 
   conditionCounts(id: string, testName?: string):
     { name: string; profile: string; failed: number; total: number }[] {
-    return this.db.prepare(`SELECT results.name, batch_conditions.profile,
-      SUM(results.outcome='failed') AS failed, COUNT(*) AS total FROM results
-      JOIN batch_conditions ON batch_conditions.run_id=results.run_id AND
-        batch_conditions.batch_index=results.batch_index
-      WHERE results.run_id=? AND results.outcome IN ('passed','failed')
-      AND (? IS NULL OR results.name=?) GROUP BY results.name, batch_conditions.profile
-      ORDER BY results.name COLLATE BINARY, batch_conditions.profile COLLATE BINARY`)
-      .all(id, testName ?? null, testName ?? null) as
+    return this.db.prepare(`
+      WITH combined AS (
+        SELECT results.name, batch_conditions.profile, results.outcome
+        FROM results
+        JOIN batch_conditions ON batch_conditions.run_id=results.run_id AND
+          batch_conditions.batch_index=results.batch_index
+        WHERE results.run_id=? AND results.outcome IN ('passed','failed')
+        UNION ALL
+        SELECT monitoring_results.name, batch_conditions.profile, monitoring_results.outcome
+        FROM monitoring_results
+        JOIN batch_conditions ON batch_conditions.run_id=monitoring_results.run_id AND
+          batch_conditions.batch_index=(1000000 + monitoring_results.batch_index)
+        WHERE monitoring_results.run_id=? AND monitoring_results.branch='original' AND monitoring_results.outcome IN ('passed','failed')
+      )
+      SELECT name, profile, SUM(outcome='failed') AS failed, COUNT(*) AS total
+      FROM combined
+      WHERE (? IS NULL OR name=?)
+      GROUP BY name, profile
+      ORDER BY name COLLATE BINARY, profile COLLATE BINARY
+    `).all(id, id, testName ?? null, testName ?? null) as
       { name: string; profile: string; failed: number; total: number }[];
   }
 
   hasBatch(id: string, index: number): boolean {
     const statement = 'SELECT 1 FROM batches WHERE run_id=? AND batch_index=?';
+    return Boolean(this.db.prepare(statement).get(id, index));
+  }
+
+  hasMonitoringBatch(id: string, index: number): boolean {
+    const statement = 'SELECT 1 FROM monitoring_results WHERE run_id=? AND batch_index=? LIMIT 1';
     return Boolean(this.db.prepare(statement).get(id, index));
   }
 
@@ -372,12 +400,69 @@ export class Ledger {
     }
   }
 
-  proofResults(id: string, testName: string, attempt = 1): TestResult[] {
+  proofResults(id: string, testName: string, attempt = 1): (TestResult & { batch: number })[] {
     return this.db.prepare(`
-      SELECT name, outcome, reason FROM proof_results
+      SELECT name, outcome, reason, batch_index AS batch FROM proof_results
+      WHERE run_id=? AND test_name=? AND attempt=?
+      ORDER BY batch_index, iteration, name COLLATE BINARY
+    `).all(id, testName, attempt) as unknown as (TestResult & { batch: number })[];
+  }
+
+  hasReproduceBatch(id: string, testName: string, attempt: number, batch: number, scope: string): boolean {
+    return Boolean(this.db.prepare(
+      'SELECT 1 FROM reproduce_batches WHERE run_id=? AND test_name=? AND attempt=? AND batch_index=? AND scope=?',
+    ).get(id, testName, attempt, batch, scope));
+  }
+
+  recordReproduceBatch(
+    id: string, testName: string, attempt: number, batch: number, scope: string, results: TestResult[][],
+  ): void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const inserted = this.db.prepare(
+        'INSERT OR IGNORE INTO reproduce_batches VALUES(?,?,?,?,?)',
+      ).run(id, testName, attempt, batch, scope);
+      if (inserted.changes) {
+        const put = this.db.prepare('INSERT INTO reproduce_results VALUES(?,?,?,?,?,?,?,?,?)');
+        results.forEach((items, iteration) => items.forEach((result) => {
+          put.run(id, testName, attempt, batch, iteration, result.name, result.outcome,
+            result.reason?.slice(0, 2000) ?? null, scope);
+        }));
+      }
+      this.db.exec('COMMIT');
+      this.recordActivity(id);
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  reproduceResults(id: string, testName: string, attempt = 1, scope?: string): TestResult[] {
+    if (scope) {
+      return this.db.prepare(`
+        SELECT name, outcome, reason FROM reproduce_results
+        WHERE run_id=? AND test_name=? AND attempt=? AND scope=?
+        ORDER BY batch_index, iteration, name COLLATE BINARY
+      `).all(id, testName, attempt, scope) as unknown as TestResult[];
+    }
+    return this.db.prepare(`
+      SELECT name, outcome, reason FROM reproduce_results
       WHERE run_id=? AND test_name=? AND attempt=?
       ORDER BY batch_index, iteration, name COLLATE BINARY
     `).all(id, testName, attempt) as unknown as TestResult[];
+  }
+
+  hasFailedBefore(id: string, testName: string): boolean {
+    const row = this.db.prepare(`
+      SELECT 1 FROM (
+        SELECT name, outcome FROM results WHERE run_id=?
+        UNION ALL
+        SELECT name, outcome FROM reproduce_results WHERE run_id=?
+        UNION ALL
+        SELECT name, outcome FROM monitoring_results WHERE run_id=?
+      ) WHERE name=? AND outcome='failed' LIMIT 1
+    `).get(id, id, id, testName);
+    return Boolean(row);
   }
 
   setPhase(id: string, record: PhaseRecord): void {
@@ -483,20 +568,29 @@ export class Ledger {
   }
 
   recordMonitoringBatch(
-    id: string, batch: number, branch: string, results: TestResult[][],
+    id: string, batch: number, results: { branch: string; rows: TestResult[][] }[],
   ): void {
-    const insert = this.db.prepare(`INSERT INTO monitoring_results
-      VALUES(?,?,?,?,?,?,?)`);
-    results.forEach((items, iteration) => items.forEach((item) => insert.run(
-      id, batch, branch, iteration, item.name, item.outcome, item.reason?.slice(0, 2000) ?? null,
-    )));
-    this.recordActivity(id);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const insert = this.db.prepare(`INSERT INTO monitoring_results
+        VALUES(?,?,?,?,?,?,?)`);
+      results.forEach((res) => {
+        res.rows.forEach((items, iteration) => items.forEach((item) => insert.run(
+          id, batch, res.branch, iteration, item.name, item.outcome, item.reason?.slice(0, 2000) ?? null,
+        )));
+      });
+      this.db.exec('COMMIT');
+      this.recordActivity(id);
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   monitoringFlakes(id: string): { name: string; failed: number; total: number }[] {
     return this.db.prepare(`
       SELECT name, SUM(outcome='failed') AS failed, COUNT(*) AS total
-      FROM monitoring_results WHERE run_id=? AND outcome IN ('passed','failed')
+      FROM monitoring_results WHERE run_id=? AND branch='original' AND outcome IN ('passed','failed')
       GROUP BY name HAVING SUM(outcome='failed')>0 AND SUM(outcome='passed')>0
       ORDER BY name COLLATE BINARY
     `).all(id) as { name: string; failed: number; total: number }[];
@@ -506,6 +600,22 @@ export class Ledger {
     const row = this.db.prepare(`SELECT COUNT(*) AS count FROM monitoring_results
       WHERE run_id=?`).get(id) as { count: number };
     return row.count;
+  }
+
+  monitoringBranchStats(id: string, branch: string, testName: string): { failed: number; infrastructure: number; total: number } {
+    const row = this.db.prepare(`
+      SELECT 
+        SUM(outcome='failed' AND name=?) AS failed, 
+        SUM(outcome='infrastructure' AND name='__infrastructure__') AS infrastructure,
+        SUM(outcome IN ('passed', 'failed') AND name=?) AS total
+      FROM monitoring_results
+      WHERE run_id=? AND branch=? AND (name=? OR name='__infrastructure__')
+    `).get(testName, testName, id, branch, testName) as { failed: number; infrastructure: number; total: number } | undefined;
+    return { 
+      failed: row?.failed ?? 0, 
+      infrastructure: row?.infrastructure ?? 0,
+      total: row?.total ?? 0 
+    };
   }
 
   recordActivity(id: string, at = Date.now()): void {

@@ -4,6 +4,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { requireProgram } from './program-path.js';
 
 const git = requireProgram('git');
@@ -21,9 +22,10 @@ async function until(path: string, predicate: (text: string) => boolean): Promis
   throw new Error(`crash harness did not record the expected event: ${path}: ${last}`);
 }
 
-function launch(directory: string, id: string, phase: string, record: string) {
+function launch(directory: string, id: string, phase: string, record: string, env: NodeJS.ProcessEnv = {}) {
   return spawn(process.execPath, [entry, id, phase, record], {
     cwd: directory, stdio: ['ignore', 'ignore', 'inherit'],
+    env: { ...process.env, ...env },
   });
 }
 
@@ -31,7 +33,7 @@ async function exit(child: ReturnType<typeof launch>): Promise<void> {
   await new Promise<void>((done) => child.once('close', () => done()));
 }
 
-async function runCrash(phase: string): Promise<void> {
+async function setupDirectory(phase: string): Promise<{ directory: string, target: string, record: string, id: string }> {
   const directory = await mkdtemp(join(tmpdir(), `coinflip-hunt-${phase}-`));
   const target = join(directory, 'package');
   const record = join(directory, 'independent-record.txt');
@@ -46,10 +48,16 @@ async function runCrash(phase: string): Promise<void> {
   execFileSync(git, ['config', 'user.email', 'crash@example.invalid'], { cwd: directory });
   execFileSync(git, ['add', '.'], { cwd: directory });
   execFileSync(git, ['commit', '-qm', 'initial'], { cwd: directory });
+  return { directory, target, record, id };
+}
+
+async function runCrash(phase: string): Promise<void> {
+  const { directory, record, id } = await setupDirectory(phase);
   let child = launch(directory, id, phase, record);
   let workerPid: number | undefined;
   try {
     const trigger = phase === 'diagnose' ? 'diagnose-call' :
+      phase === 'reproduce' ? 'control-waiting' :
       phase === 'fix' ? 'worker-' :
       phase === 'inspect' ? 'inspect-call' : phase === 'prove' ? 'proof-waiting' :
       phase === 'publish' ? 'pr-created' : '<!-- coinflip:';
@@ -74,12 +82,20 @@ async function runCrash(phase: string): Promise<void> {
       const name = event.slice('phase-'.length);
       phaseCounts.set(name, (phaseCounts.get(name) ?? 0) + 1);
     }
-    for (const name of ['diagnose', 'fix', 'inspect', 'prove', 'publish', 'gate']) {
+    for (const name of ['diagnose', 'reproduce', 'fix', 'inspect', 'prove', 'publish', 'gate']) {
       const publishing = phase === 'publish' || phase === 'gate';
       const expected = !publishing && ['publish', 'gate'].includes(name) ? 0 :
         name === phase ? 2 : 1;
       assert.equal(phaseCounts.get(name) ?? 0, expected, `${phase}: ${name} phase count`);
     }
+    
+    if (phase === 'reproduce') {
+      assert.equal(events.filter(e => e === 'control-0-0').length, 1, 'control-0-0');
+      assert.equal(events.filter(e => e === 'control-0-1').length, 1, 'control-0-1');
+      assert.equal(events.filter(e => e === 'control-1-0').length, 2, 'control-1-0');
+      assert.equal(events.filter(e => e === 'control-1-1').length, 1, 'control-1-1');
+    }
+
     const proofZero = events.filter((event) => event.startsWith('proof-0-')).length;
     assert.equal(proofZero, 2, 'first finished proof batch has exactly two iterations');
     const database = resolve(directory, '.coinflip', 'ledger.sqlite');
@@ -89,17 +105,25 @@ async function runCrash(phase: string): Promise<void> {
       console.log(JSON.stringify({
         proofs: db.prepare('SELECT batch_index, COUNT(*) AS n FROM proof_results '
           + 'WHERE run_id=? GROUP BY batch_index').all(${JSON.stringify(id)}),
+        reproduce: db.prepare('SELECT batch_index, COUNT(*) AS n FROM reproduce_results '
+          + 'WHERE run_id=? GROUP BY batch_index').all(${JSON.stringify(id)}),
         phases: db.prepare('SELECT phase, state FROM phases WHERE run_id=?')
           .all(${JSON.stringify(id)})
       })); db.close();
     `], { encoding: 'utf8' });
     const state = JSON.parse(output) as {
       proofs: Array<{ batch_index: number; n: number }>;
+      reproduce: Array<{ batch_index: number; n: number }>;
       phases: Array<{ phase: string; state: string }>;
     };
-    const batches = state.proofs.map((item) => item.batch_index)
-      .sort((left, right) => left - right);
-    assert.deepEqual(batches, [0, 1]);
+    if (phase === 'reproduce') {
+      const batches = state.reproduce.map((item) => item.batch_index)
+        .sort((left, right) => left - right);
+      assert.deepEqual(batches, [0, 1]); // Two batches (0 and 1)
+      assert.ok(state.reproduce.every(b => b.n === 2)); // 2 iterations per batch (batchSize=2)
+    }
+    const batches = state.proofs.map((item) => item.batch_index).sort((left, right) => left - right);
+    assert.deepEqual(batches, [0, 500000]);
     assert.ok(state.phases.every((item) => item.state === 'completed'));
     const worktrees = execFileSync(git, ['-C', directory, 'worktree', 'list', '--porcelain'], {
       encoding: 'utf8',
@@ -129,7 +153,50 @@ async function runCrash(phase: string): Promise<void> {
   }
 }
 
+async function closed(child: ReturnType<typeof launch>): Promise<{ code: number | null; signal: string | null }> {
+  const timer = setTimeout(() => child.kill('SIGKILL'), 30_000);
+  try {
+    return await new Promise((done) =>
+      child.once('close', (code, signal) => done({ code, signal })));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function runMonitoringCrash(): Promise<void> {
+  const { directory, record, id } = await setupDirectory('monitoring');
+  try {
+    const first = await closed(launch(directory, id, 'monitoring', record,
+      { COINFLIP_TEST_CRASH_AFTER_MONITORING: '0' }));
+    assert.equal(first.signal, 'SIGKILL');
+    await writeFile(join(directory, 'resume.flag'), 'resume');
+    const second = await closed(launch(directory, id, 'monitoring', record));
+    assert.equal(second.code, 0);
+    const events = (await readFile(record, 'utf8')).trim().split('\n');
+    assert.equal(events.filter((event) => event === 'detect-0-0').length, 3,
+      'detection, original and repaired code: batch 0 was not run again');
+    const db = new DatabaseSync(resolve(directory, '.coinflip', 'ledger.sqlite'));
+    try {
+      const batches = (db.prepare('SELECT DISTINCT batch_index AS batch FROM monitoring_results ORDER BY batch_index')
+        .all() as Array<{ batch: number }>).map((row) => row.batch);
+      assert.ok(batches.length >= 2, 'monitoring went on after the crash');
+      assert.deepEqual(batches, batches.map((_batch, index) => index), 'no gap in the batches');
+      const twice = db.prepare('SELECT COUNT(*) AS n FROM monitoring_results '
+        + 'GROUP BY branch, batch_index, iteration, name HAVING COUNT(*) > 1').all();
+      assert.equal(twice.length, 0, 'no result is stored twice');
+    } finally {
+      db.close();
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+test('hunt crash recovery survives SIGKILL while monitoring', async () => {
+    await runMonitoringCrash();
+});
+
 test('hunt crash recovery survives SIGKILL in every crew phase',
   { concurrency: true }, async () => {
-  await Promise.all(['diagnose', 'fix', 'inspect', 'prove', 'publish', 'gate'].map(runCrash));
+  await Promise.all(['diagnose', 'reproduce', 'fix', 'inspect', 'prove', 'publish', 'gate'].map(runCrash));
 });
