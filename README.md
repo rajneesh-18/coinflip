@@ -44,6 +44,25 @@ node dist/cli.js report --run-id hunt-1
 The four flaky tests in `demo/planted-flakes` were planted for the demo. Worker models can be
 configured with options such as `--worker-model google/gemini-3.5-flash-lite`.
 
+## A night without a person
+
+On 20 December 2026 Coinflip worked alone for 7 hours on `demo/planted-flakes`, from 18:00 to 01:00 IST, without a
+restart. The four flaky tests there were planted on purpose. The log is [runs/night-1.log](runs/night-1.log) (times in
+UTC), the morning report is [runs/night-1.report.md](runs/night-1.report.md).
+
+| Flaky test | Proof of the repair | Original while monitoring | Repaired while monitoring |
+|---|---|---|---|
+| Concurrent balance changes | 0 of 300 failed | 1066 of 2500 failed | 0 of 2500 failed |
+| Unique ids | 0 of 300 failed | 1249 of 2500 failed | 0 of 2500 failed |
+| Order of job results | 0 of 300 failed | 1004 of 2500 failed | 0 of 2500 failed |
+| Settings load | 0 of 300 failed | 1036 of 2500 failed | 0 of 2500 failed |
+
+The repairs took the first 15 minutes; the rest of the time went into monitoring. What to know before trusting it:
+
+- Publishing was off in this run, so no pull requests were opened and the SonarQube gate step did not run.
+- The repair for the order of job results runs the jobs one after another. The order is right, but it is slower than
+  running them together. A person should look at this before merging.
+
 ## Hunt options and test conditions
 
 ### Hunt options
