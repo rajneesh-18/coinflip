@@ -112,6 +112,14 @@ Without `--min-hours`, the run is interrupted when all worker models are used up
 With `--min-hours`, the run is not interrupted when all worker models are used up: testing goes on
 and the open repairs are tried again every 30 minutes.
 
+## AI tools used
+
+- Tirion wrote the code, and it is the Fixer inside Coinflip.
+- Claude Code was used for planning, written briefs, review and testing. It also supplied the exact code of a few tests that
+  Tirion then put in.
+- Models: Tirion ran on GPT-6 Luna (ChatGPT free plan) and on Gemini models (free tier). The Detective and the
+  Skeptic use Gemini models.
+
 ## Development
 
 Tests run with `npm test`. Type checking runs with `npm run typecheck`. Development-only
